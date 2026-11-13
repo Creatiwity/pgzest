@@ -6,6 +6,12 @@ from the commit messages ([Conventional Commits](https://www.conventionalcommits
 versions follow [Semantic Versioning](https://semver.org) — before 1.0, a
 minor version may break.
 
+## [0.2.3] - 2026-11-13
+
+### Fixes
+
+- **macros**: hovering a query string shows the query, not the generated code (db08a64)
+
 ## [0.2.2] - 2026-11-13
 
 ### Fixes
