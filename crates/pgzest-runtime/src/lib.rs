@@ -12,6 +12,12 @@
 //!
 //! Any client works: [`GenericClient`] covers client, transaction and
 //! pooled connection.
+//!
+//! With the `tracing` feature, each call is a client span named after the
+//! query (OpenTelemetry database conventions: `db.system.name`,
+//! `db.query.summary`, `db.query.text`, `db.response.returned_rows`,
+//! `db.response.status_code`, `error.type`). The SQL is the static text,
+//! parameters are never inlined into it: it is safe to export.
 
 use std::fmt;
 
@@ -96,6 +102,70 @@ impl std::error::Error for Error {
     }
 }
 
+impl Error {
+    /// Kind of error, for `error.type`: the SQLSTATE of a PostgreSQL error,
+    /// otherwise the variant.
+    pub fn kind(&self) -> &str {
+        match self {
+            Error::Db { source, .. } => source.code().map_or("db", |c| c.code()),
+            Error::RowCount { .. } => "row_count",
+            Error::Decode { .. } => "decode",
+            Error::Io { .. } => "io",
+        }
+    }
+}
+
+/// Runs `call`, the execution of query `name`: within a client span with
+/// the `tracing` feature (rows given by `rows`, error recorded), as is
+/// otherwise.
+async fn traced<T>(
+    name: &'static str,
+    sql: &'static str,
+    call: impl std::future::Future<Output = Result<T, Error>>,
+    rows: fn(&T) -> Option<u64>,
+) -> Result<T, Error> {
+    #[cfg(feature = "tracing")]
+    {
+        use tracing::Instrument;
+        let span = tracing::info_span!(
+            target: "pgzest",
+            "pgzest.query",
+            otel.name = name,
+            otel.kind = "client",
+            db.system.name = "postgresql",
+            db.query.summary = name,
+            db.query.text = sql,
+            db.response.returned_rows = tracing::field::Empty,
+            db.response.status_code = tracing::field::Empty,
+            "error.type" = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let result = call.instrument(span.clone()).await;
+        match &result {
+            Ok(v) => {
+                if let Some(n) = rows(v) {
+                    span.record("db.response.returned_rows", n);
+                }
+            }
+            Err(e) => {
+                if let Error::Db { source, .. } = e
+                    && let Some(code) = source.code()
+                {
+                    span.record("db.response.status_code", code.code());
+                }
+                span.record("error.type", e.kind());
+                span.record("otel.status_code", "ERROR");
+            }
+        }
+        result
+    }
+    #[cfg(not(feature = "tracing"))]
+    {
+        let _ = (name, sql, rows);
+        call.await
+    }
+}
+
 /// Decoding of a row into the generated struct.
 pub type Decode<T> = fn(&Row) -> Result<T, tokio_postgres::Error>;
 
@@ -139,11 +209,14 @@ pub async fn fetch_all<C: GenericClient + ?Sized, T>(
     params: &[Param<'_>],
     f: Decode<T>,
 ) -> Result<Vec<T>, Error> {
-    rows(client, q, params)
-        .await?
-        .iter()
-        .map(|r| decode(q, r, f))
-        .collect()
+    let call = async {
+        rows(client, q, params)
+            .await?
+            .iter()
+            .map(|r| decode(q, r, f))
+            .collect()
+    };
+    traced(q.name, q.sql, call, |v: &Vec<T>| Some(v.len() as u64)).await
 }
 
 /// Zero or one row; more than one is an error.
@@ -153,15 +226,24 @@ pub async fn fetch_optional<C: GenericClient + ?Sized, T>(
     params: &[Param<'_>],
     f: Decode<T>,
 ) -> Result<Option<T>, Error> {
-    match rows(client, q, params).await?.as_slice() {
-        [] => Ok(None),
-        [row] => decode(q, row, f).map(Some),
-        more => Err(Error::RowCount {
-            query: q.name,
-            expected: "at most one row",
-            got: more.len(),
-        }),
-    }
+    let call = async {
+        match rows(client, q, params).await?.as_slice() {
+            [] => Ok(None),
+            [row] => decode(q, row, f).map(Some),
+            more => Err(Error::RowCount {
+                query: q.name,
+                expected: "at most one row",
+                got: more.len(),
+            }),
+        }
+    };
+    traced(
+        q.name,
+        q.sql,
+        call,
+        |v: &Option<T>| Some(v.is_some() as u64),
+    )
+    .await
 }
 
 /// Exactly one row.
@@ -171,14 +253,17 @@ pub async fn fetch_one<C: GenericClient + ?Sized, T>(
     params: &[Param<'_>],
     f: Decode<T>,
 ) -> Result<T, Error> {
-    match rows(client, q, params).await?.as_slice() {
-        [row] => decode(q, row, f),
-        other => Err(Error::RowCount {
-            query: q.name,
-            expected: "exactly one row",
-            got: other.len(),
-        }),
-    }
+    let call = async {
+        match rows(client, q, params).await?.as_slice() {
+            [row] => decode(q, row, f),
+            other => Err(Error::RowCount {
+                query: q.name,
+                expected: "exactly one row",
+                got: other.len(),
+            }),
+        }
+    };
+    traced(q.name, q.sql, call, |_: &T| Some(1)).await
 }
 
 /// Statement returning no rows: number of affected rows.
@@ -191,13 +276,17 @@ pub async fn execute<C: GenericClient + ?Sized>(
         query: q.name,
         source,
     };
-    match static_types(q) {
-        Some(types) => {
-            let typed: Vec<(Param<'_>, Type)> = params.iter().copied().zip(types).collect();
-            client.execute_typed(q.sql, &typed).await.map_err(db)
+    let call = async {
+        match static_types(q) {
+            Some(types) => {
+                let typed: Vec<(Param<'_>, Type)> = params.iter().copied().zip(types).collect();
+                client.execute_typed(q.sql, &typed).await.map_err(db)
+            }
+            None => client.execute(q.sql, params).await.map_err(db),
         }
-        None => client.execute(q.sql, params).await.map_err(db),
-    }
+    };
+    // Affected rows are not returned rows: not recorded as such.
+    traced(q.name, q.sql, call, |_: &u64| None).await
 }
 
 /// Script (`:script`): its statements sent in a single simple-query
@@ -211,13 +300,16 @@ pub async fn execute_script<C: GenericClient + ?Sized>(
     params: &[Param<'_>],
 ) -> Result<(), Error> {
     debug_assert!(params.is_empty(), "a script takes no parameters");
-    client
-        .batch_execute(q.sql)
-        .await
-        .map_err(|source| Error::Db {
-            query: q.name,
-            source,
-        })
+    let call = async {
+        client
+            .batch_execute(q.sql)
+            .await
+            .map_err(|source| Error::Db {
+                query: q.name,
+                source,
+            })
+    };
+    traced(q.name, q.sql, call, |_: &()| None).await
 }
 
 /// PostgreSQL enum seen as its labels: text encoding and decoding
@@ -381,6 +473,15 @@ pub struct CopyIn {
     pub column_oids: Option<&'static [u32]>,
 }
 
+/// Runs `call`, a whole binary `COPY` (opened, written, finished), within
+/// its span with the `tracing` feature. Used by generated code.
+pub async fn copy_call(
+    copy: &'static CopyIn,
+    call: impl std::future::Future<Output = Result<u64, Error>>,
+) -> Result<u64, Error> {
+    traced(copy.name, copy.sql, call, |_: &u64| None).await
+}
+
 /// Typed binary writing of a `COPY`: one row per call to [`write`].
 ///
 /// [`write`]: BinaryCopy::write
@@ -468,22 +569,25 @@ where
         query: copy.name,
         source,
     };
-    let sink = client.copy_in_sink(copy.sql).await.map_err(db)?;
-    let mut sink = Box::pin(sink);
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).await.map_err(|e| Error::Io {
-            query: copy.name,
-            source: e,
-        })?;
-        if n == 0 {
-            break;
+    let call = async {
+        let sink = client.copy_in_sink(copy.sql).await.map_err(db)?;
+        let mut sink = Box::pin(sink);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).await.map_err(|e| Error::Io {
+                query: copy.name,
+                source: e,
+            })?;
+            if n == 0 {
+                break;
+            }
+            sink.send(bytes::Bytes::copy_from_slice(&buf[..n]))
+                .await
+                .map_err(db)?;
         }
-        sink.send(bytes::Bytes::copy_from_slice(&buf[..n]))
-            .await
-            .map_err(db)?;
-    }
-    sink.as_mut().finish().await.map_err(db)
+        sink.as_mut().finish().await.map_err(db)
+    };
+    traced(copy.name, copy.sql, call, |_: &u64| None).await
 }
 
 // ── Row streams ───────────────────────────────────────────────────────────────
@@ -503,16 +607,21 @@ where
         query: q.name,
         source,
     };
-    let rows = match static_types(q) {
-        Some(types) => client
-            .query_typed_raw(q.sql, params.iter().copied().zip(types))
-            .await
-            .map_err(db)?,
-        None => client
-            .query_raw(q.sql, params.iter().copied())
-            .await
-            .map_err(db)?,
+    // The span covers the query until its first row is ready; the rows
+    // are then consumed outside it.
+    let start = async {
+        match static_types(q) {
+            Some(types) => client
+                .query_typed_raw(q.sql, params.iter().copied().zip(types))
+                .await
+                .map_err(db),
+            None => client
+                .query_raw(q.sql, params.iter().copied())
+                .await
+                .map_err(db),
+        }
     };
+    let rows = traced(q.name, q.sql, start, |_| None).await?;
     let name = q.name;
     Ok(rows.map(move |r| match r {
         Ok(row) => f(&row).map_err(|source| Error::Decode {

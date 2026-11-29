@@ -746,7 +746,7 @@ impl Generator<'_> {
             .join(", ");
         let _ = writeln!(
             o,
-            "/// Binary copy of the records; returns the number of rows copied.\n#[allow(dead_code)]\npub async fn {fn_name}<'a, C: {rt}::CopyClient + ?Sized>(client: &C, records: impl IntoIterator<Item = {item}>) -> Result<u64, {rt}::Error> {{\n    let mut copy = {rt}::BinaryCopy::open(client, &{const_name}).await?;\n    for r in records {{\n        copy.write(&[{values}]).await?;\n    }}\n    copy.finish().await\n}}\n"
+            "/// Binary copy of the records; returns the number of rows copied.\n#[allow(dead_code)]\npub async fn {fn_name}<'a, C: {rt}::CopyClient + ?Sized>(client: &C, records: impl IntoIterator<Item = {item}>) -> Result<u64, {rt}::Error> {{\n    {rt}::copy_call(&{const_name}, async {{\n        let mut copy = {rt}::BinaryCopy::open(client, &{const_name}).await?;\n        for r in records {{\n            copy.write(&[{values}]).await?;\n        }}\n        copy.finish().await\n    }})\n    .await\n}}\n"
         );
         Ok(o)
     }

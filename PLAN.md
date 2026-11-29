@@ -871,6 +871,9 @@ Additions (2026-11-29, siren adoption — `docs/adoption/siren.md`):
   a nullable column gives `Option<Option<T>>` (descriptor:
   `nullable_conditions`): absent, the column is left alone; `Some(None)`
   sets NULL.
+- `tracing` feature of `pgzest-runtime`: one client span per generated
+  call (OpenTelemetry database conventions; name = the query's name, text
+  = the static SQL, rows, SQLSTATE).
 
 Remaining:
 - Fragments in a hand-written `CREATE FUNCTION … AS $$…$$`: not

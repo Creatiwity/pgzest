@@ -333,3 +333,29 @@ is included for recompilation, and an error is positioned inside it
 `pgzest_runtime::Error`: `Db` (PostgreSQL or connection error),
 `RowCount` (number of rows contrary to the cardinality), `Decode`
 (undecodable value), `Io` (reading `COPY` data). Each one names the query.
+`Error::kind()` gives the SQLSTATE of a PostgreSQL error (`23505`), or
+the variant (`row_count`, `decode`, `io`).
+
+## Observability
+
+With the `tracing` feature of `pgzest-runtime`, each generated call is a
+client span named after the query, following OpenTelemetry's database
+conventions:
+
+```toml
+pgzest-runtime = { version = "0.2", features = ["tracing"] }
+```
+
+| Field | Value |
+|---|---|
+| `otel.name`, `db.query.summary` | the query's name (`page_by_id`): one name per query, whatever its values |
+| `otel.kind` | `client` |
+| `db.system.name` | `postgresql` |
+| `db.query.text` | the SQL sent, with `$1…$n`: parameters are never inlined, the text is safe to export |
+| `db.response.returned_rows` | rows returned (`fetch_*`) |
+| `db.response.status_code`, `error.type` | SQLSTATE of a PostgreSQL error; `error.type` is the variant otherwise |
+| `otel.status_code` | `ERROR` on failure |
+
+`tracing-opentelemetry` exports them over OTLP as the application's other
+spans; nothing is emitted without the feature. A stream's span ends when
+its first row is ready; a `COPY`'s spans the whole copy.

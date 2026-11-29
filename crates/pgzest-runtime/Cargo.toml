@@ -21,10 +21,14 @@ tokio = { workspace = true }
 serde_json = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+# `tracing`: one client span per generated call (OpenTelemetry database
+# conventions), exported by the application's subscriber.
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 
 [features]
 trace = ["dep:serde_json", "dep:chrono"]
 opentelemetry = ["trace", "dep:opentelemetry"]
+tracing = ["dep:tracing"]
 # `migrate`: applies migrations, with their registry (`pgzest migrate apply`).
 migrate = []
 
