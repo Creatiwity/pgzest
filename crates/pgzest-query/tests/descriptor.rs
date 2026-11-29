@@ -449,6 +449,26 @@ fn optional_parameter() {
 }
 
 #[test]
+fn variants_are_rendered_statement_by_statement() {
+    // Two queries naming a choice alike (siren: `{{ t: … }}` in table
+    // position): each is rendered, none is left with its markers for the
+    // parser to stumble on.
+    let src = "-- name: a\nSELECT count(*) FROM {{ t: x = pages | y = sites }};\n\
+               -- name: b\nSELECT 1 FROM {{ t: x = pages | y = sites }} p;\n\
+               -- name: c\nSELECT 1 [[ AND [[ x ]] ]];\n\
+               -- name: d\nSELECT 1 FROM pages WHERE true [[ AND id = $id ]]";
+    let out = pgzest_query::blank_optional_markers(src);
+    assert_eq!(out.len(), src.len());
+    let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let out = squash(&out);
+    assert!(out.contains("SELECT count(*) FROM pages ;"), "{out}");
+    assert!(out.contains("SELECT 1 FROM pages p;"), "{out}");
+    // An invalid structure stays as written: the file parser reports it.
+    assert!(out.contains("SELECT 1 [[ AND [[ x ]] ]];"), "{out}");
+    assert!(out.ends_with("SELECT 1 FROM pages WHERE true AND id = $id"), "{out}");
+}
+
+#[test]
 fn query_with_variants() {
     let src = "-- name: page :many\nSELECT id, title FROM pages\nWHERE site = $site\n\
                [[ AND status = $status ]]\n\

@@ -130,6 +130,10 @@ LIMIT $limit;
   `?`; a two-value filter is written as two blocks.
 - `{{ name: a = … | b = … }}`: a choice, a Rust enum
   (`OrdersPageSort::Recent`). An alternative contains no parameter.
+  A choice may stand where an identifier is expected: it is how one query
+  is written for several tables
+  (`FROM {{ t: current = stock | next = stock_next }}`); a fragment only
+  substitutes qualifiers, never a table name.
 - Each combination is a **variant**, described at compile time (at most
   256); all must return the same columns. An error in a variant is
   reported at its position, with the variant as a note.

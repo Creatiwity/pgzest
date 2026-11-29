@@ -877,11 +877,32 @@ pub fn blank_optional_markers(sql: &str) -> String {
         }
     }
     let out = String::from_utf8(bytes).unwrap_or_else(|_| sql.to_string());
-    // Blocks and choices: the reference variant, same length.
-    match crate::dynamic::structure(&out) {
-        Ok(s) if !s.is_empty() => crate::dynamic::render(&out, &s, &reference_selection(&s)),
-        _ => out,
+    // Blocks and choices: the reference variant, same length. Statement by
+    // statement: two queries of a file may name a choice alike, and an
+    // invalid structure in one (reported by the file parser) must not leave
+    // the others unrendered.
+    let ends = tokens
+        .iter()
+        .filter(|t| t.token == Token::SemiColon)
+        .filter_map(|t| index.offset(t.span.start))
+        .chain([out.len()]);
+    let mut rendered = String::with_capacity(out.len());
+    let mut start = 0;
+    for end in ends {
+        let end = (end + 1).min(out.len());
+        if end <= start {
+            continue;
+        }
+        let stmt = &out[start..end];
+        match crate::dynamic::structure(stmt) {
+            Ok(s) if !s.is_empty() => {
+                rendered.push_str(&crate::dynamic::render(stmt, &s, &reference_selection(&s)))
+            }
+            _ => rendered.push_str(stmt),
+        }
+        start = end;
     }
+    rendered
 }
 
 /// `$…` of `sql` (SQL after fragment insertion), positions shifted by
