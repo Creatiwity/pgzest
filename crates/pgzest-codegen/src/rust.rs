@@ -442,7 +442,7 @@ impl Generator<'_> {
                         c.name
                     ));
                 }
-                let t = self.rust_type(&c.ty.pg)?;
+                let t = self.column_type(&c.ty)?;
                 let ty = match c.nullable {
                     NullabilityDesc::NonNull => t.owned,
                     NullabilityDesc::Nullable | NullabilityDesc::Unknown => {
@@ -717,7 +717,7 @@ impl Generator<'_> {
         let mut fields = Vec::new();
         let mut lifetime = false;
         for c in &d.columns {
-            let t = self.rust_type(&c.ty.pg)?;
+            let t = self.column_type(&c.ty)?;
             lifetime |= t.lifetime;
             let ty = match c.nullable {
                 NullabilityDesc::NonNull => t.borrowed,
@@ -787,8 +787,18 @@ impl Generator<'_> {
         })
     }
 
+    /// Rust type of a column: its type modifier picks a PostGIS subtype
+    /// (`geography(Point, 4326)`).
+    fn column_type(&mut self, ty: &pgzest_query::descriptor::TypeDesc) -> Result<RustTy, String> {
+        self.rust_type_with(&ty.pg, &ty.modifiers)
+    }
+
     /// Rust type of a PostgreSQL type (qualified name from the descriptor).
     fn rust_type(&mut self, qualified: &str) -> Result<RustTy, String> {
+        self.rust_type_with(qualified, &[])
+    }
+
+    fn rust_type_with(&mut self, qualified: &str, modifiers: &[String]) -> Result<RustTy, String> {
         if let Some(t) = self.opts.overrides.get(qualified) {
             return Ok(RustTy::copy(t));
         }
@@ -828,6 +838,16 @@ impl Generator<'_> {
                     borrowed: "&'a str".into(),
                     lifetime: true,
                 }),
+                (Some("postgis"), "geometry" | "geography") => {
+                    let rt = &self.opts.runtime;
+                    let g = postgis_type(qualified, modifiers)?
+                        .replace("geo_types::", &format!("{rt}::postgis::geo_types::"));
+                    Ok(RustTy {
+                        owned: format!("{rt}::postgis::Spatial<{g}>"),
+                        borrowed: format!("&'a {rt}::postgis::Spatial<{g}>"),
+                        lifetime: true,
+                    })
+                }
                 (Some(ext), _) => Err(format!(
                     "no Rust type for {qualified} (extension {ext}): declare it in the project's type mapping table"
                 )),
@@ -878,6 +898,32 @@ impl Generator<'_> {
             }
         })
     }
+}
+
+/// `geo-types` type of a PostGIS value, from its type modifier (`Point`,
+/// `MultiPolygon`…); `Geometry` without one. A Z or M subtype is refused:
+/// `geo-types` is two-dimensional.
+fn postgis_type(qualified: &str, modifiers: &[String]) -> Result<String, String> {
+    let Some(sub) = modifiers.first() else {
+        return Ok("geo_types::Geometry<f64>".into());
+    };
+    let lower = sub.to_ascii_lowercase();
+    let kind = match lower.as_str() {
+        "point" => "Point",
+        "linestring" => "LineString",
+        "polygon" => "Polygon",
+        "multipoint" => "MultiPoint",
+        "multilinestring" => "MultiLineString",
+        "multipolygon" => "MultiPolygon",
+        "geometrycollection" => "GeometryCollection",
+        "geometry" => "Geometry",
+        _ => {
+            return Err(format!(
+                "no Rust type for {qualified}({sub}): geo-types holds two-dimensional geometries only; declare it in the project's type mapping table"
+            ));
+        }
+    };
+    Ok(format!("geo_types::{kind}<f64>"))
 }
 
 /// Parts of an inline query (`query!`), to be placed in a block.
@@ -952,7 +998,7 @@ pub fn inline_query(
                     c.name
                 ));
             }
-            let t = g.rust_type(&c.ty.pg)?;
+            let t = g.column_type(&c.ty)?;
             fields.push((
                 f,
                 match c.nullable {

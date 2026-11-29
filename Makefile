@@ -137,6 +137,24 @@ oracle: oracle-up ## Check the analysis against PostgreSQL 18 (report: crates/pg
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest-runtime --features tracing --test spans -- --ignored
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest-example-rust-service -- --ignored
 
+POSTGIS_CONTAINER := pgzest-postgis
+POSTGIS_PORT      := 54319
+POSTGIS_URL       := postgres://postgres:pgzest@localhost:$(POSTGIS_PORT)/postgres
+
+.PHONY: postgis
+postgis: ## Check the runtime's PostGIS values against PostGIS 3.6 (Docker, amd64 image)
+	@command -v docker >/dev/null || { echo "docker not found"; exit 1; }
+	@if [ -z "$$(docker ps -q -f name=^$(POSTGIS_CONTAINER)$$)" ]; then \
+	  docker rm -f $(POSTGIS_CONTAINER) >/dev/null 2>&1 || true; \
+	  docker run -d --name $(POSTGIS_CONTAINER) --platform linux/amd64 -e POSTGRES_PASSWORD=pgzest \
+	    -p $(POSTGIS_PORT):5432 postgis/postgis:18-3.6 >/dev/null; \
+	fi
+	@for i in $$(seq 1 60); do \
+	  docker exec $(POSTGIS_CONTAINER) pg_isready -U postgres -h localhost >/dev/null 2>&1 && break; \
+	  sleep 2; \
+	done
+	PGZEST_POSTGIS_URL=$(POSTGIS_URL) $(CARGO) test -p pgzest-runtime --features postgis --test postgis -- --ignored
+
 .PHONY: bench
 bench: oracle-up ## Cost of the generated code vs hand-written tokio-postgres (report printed)
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test --release -p pgzest-example-rust-service --test bench -- --ignored --nocapture

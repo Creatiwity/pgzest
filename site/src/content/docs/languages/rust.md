@@ -253,6 +253,7 @@ Never assumed:
 | `date`, `time`, `timestamp`, `timestamptz` | `time::Date`, `time::Time`, `time::PrimitiveDateTime`, `time::OffsetDateTime` (or `chrono`) |
 | array `T[]` | `Vec<Option<T>>` (parameter: `&[T]`, or `&[Option<T>]`, see above) |
 | project enum | generated Rust enum (PascalCase variants) |
+| PostGIS `geometry`, `geography` | `pgzest_runtime::postgis::Spatial<T>`, `T` from the type modifier ([PostGIS](#postgis)) |
 | domain | type of its base type |
 
 A type missing from the table is a **refusal**, never a fallback: declare
@@ -335,6 +336,34 @@ is included for recompilation, and an error is positioned inside it
 (undecodable value), `Io` (reading `COPY` data). Each one names the query.
 `Error::kind()` gives the SQLSTATE of a PostgreSQL error (`23505`), or
 the variant (`row_count`, `decode`, `io`).
+
+## PostGIS
+
+With the `postgis` feature of `pgzest-runtime`, `geometry` and
+`geography` values are [`geo-types`](https://docs.rs/geo-types) geometries
+in a `Spatial<T>`, which also carries the SRID (`spatial.geometry`,
+`spatial.srid`; `Deref` to the geometry). `geo-types` is re-exported as
+`pgzest_runtime::postgis::geo_types`.
+
+```toml
+pgzest-runtime = { version = "0.2", features = ["postgis"] }
+```
+
+| Column | Rust |
+|---|---|
+| `geography(Point, 4326)` | `Spatial<Point<f64>>` |
+| `geometry(MultiPolygon, 2154)` | `Spatial<MultiPolygon<f64>>` (likewise `LineString`, `Polygon`, `MultiPoint`, `MultiLineString`, `GeometryCollection`) |
+| `geometry`, an expression (`ST_Buffer(…)`), a parameter | `Spatial<Geometry<f64>>` |
+| `geometry(PointZ, …)`, `…M`, `…ZM` | refused: `geo-types` is two-dimensional; declare a type in the project's mapping table |
+
+- Values travel as EWKB. A value with Z or M coordinates, an empty point
+  or a curve is a decoding error, never truncated.
+- Written without an SRID (`Spatial::new(p)`), a `geography` takes 4326,
+  PostGIS's default; a `geometry` column constrained to an SRID refuses
+  it: write `Spatial::with_srid(p, 2154)`.
+- Nullability follows the general rule: `ST_Y(position::geometry)` is
+  `Option<f64>` even on a `NOT NULL` column (`ST_Y` of an empty point is
+  NULL); `coalesce` it, or project the column itself.
 
 ## Observability
 

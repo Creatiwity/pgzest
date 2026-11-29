@@ -23,6 +23,8 @@ use std::fmt;
 
 #[cfg(feature = "migrate")]
 pub mod migrate;
+#[cfg(feature = "postgis")]
+pub mod postgis;
 #[cfg(feature = "trace")]
 pub mod trace;
 
@@ -83,7 +85,12 @@ impl fmt::Display for Error {
                 "query `{query}`: expected {expected}, {got} row(s) returned"
             ),
             Error::Decode { query, source } => {
-                write!(f, "query `{query}`: decoding a row: {source}")
+                write!(f, "query `{query}`: decoding a row: {source}")?;
+                // tokio-postgres keeps the decoder's reason as the cause.
+                match std::error::Error::source(source) {
+                    Some(cause) => write!(f, ": {cause}"),
+                    None => Ok(()),
+                }
             }
             Error::Io { query, source } => {
                 write!(f, "query `{query}`: reading data: {source}")

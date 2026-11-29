@@ -59,6 +59,42 @@ fn types_nullability_cardinality() {
 }
 
 #[test]
+fn postgis_values_by_type_modifier() {
+    let cat = ProjectCatalog::from_sql(
+        "CREATE EXTENSION postgis;\n\
+         CREATE TABLE lieu (id INT PRIMARY KEY, position geography(Point, 4326) NOT NULL,\n\
+           zone geometry(MultiPolygon, 2154), trace geometry, p3 geometry(PointZ, 4326));",
+    )
+    .expect("schema");
+    let generate = |sql: &str| {
+        let file = parse_query_file(sql);
+        let d: Vec<_> = file
+            .queries
+            .iter()
+            .map(|q| describe_named(&cat, q).expect("descriptor"))
+            .collect();
+        generate_rust(&d, &cat, &RustOptions::default())
+    };
+    let code = generate(
+        "-- name: lieux\nSELECT position, zone, trace, ST_Buffer(zone, 1) AS b FROM lieu WHERE ST_DWithin(position, $p, 1000);\n",
+    )
+    .expect("code");
+    let g = "pgzest_runtime::postgis::geo_types";
+    for expected in [
+        format!("pub position: pgzest_runtime::postgis::Spatial<{g}::Point<f64>>,"),
+        format!("pub zone: Option<pgzest_runtime::postgis::Spatial<{g}::MultiPolygon<f64>>>,"),
+        format!("pub trace: Option<pgzest_runtime::postgis::Spatial<{g}::Geometry<f64>>>,"),
+        format!("pub b: Option<pgzest_runtime::postgis::Spatial<{g}::Geometry<f64>>>,"),
+        format!("pub p: &'a pgzest_runtime::postgis::Spatial<{g}::Geometry<f64>>,"),
+    ] {
+        assert!(code.contains(&expected), "{expected:?} expected:\n{code}");
+    }
+    // Two-dimensional only: a Z column is refused, not truncated.
+    let err = generate("-- name: p3\nSELECT p3 FROM lieu;\n").expect_err("PointZ");
+    assert!(err[0].contains("geometry(PointZ)"), "{err:?}");
+}
+
+#[test]
 fn nullable_elements_and_patch_blocks() {
     let code = generate(
         "-- name: upsert_notes\n\

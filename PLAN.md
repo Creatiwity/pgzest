@@ -755,7 +755,7 @@ Done (2026-11-02):
 - Prisma and Diesel migrations read as is (`[migrations]
   directory`): a Prisma project like Mesalia plugs in without conversion.
 
-Remaining: per-pack type mapping (PostGIS), checked CSV
+Remaining: checked CSV
 header (`HEADER MATCH`), comparison with sqlx (crate unavailable
 offline), budget measured on a Mesalia-sized project.
 
@@ -874,6 +874,10 @@ Additions (2026-11-29, siren adoption — `docs/adoption/siren.md`):
 - `tracing` feature of `pgzest-runtime`: one client span per generated
   call (OpenTelemetry database conventions; name = the query's name, text
   = the static SQL, rows, SQLSTATE).
+- `postgis` feature of `pgzest-runtime`: `geometry`/`geography` as
+  `Spatial<T>` (`geo-types` and the SRID, EWKB), `T` chosen from the
+  column's type modifier (`geography(Point, 4326)` → `Point<f64>`); Z/M
+  refused, never truncated. `make postgis` checks it on PostGIS 3.6.
 
 Remaining:
 - Fragments in a hand-written `CREATE FUNCTION … AS $$…$$`: not
