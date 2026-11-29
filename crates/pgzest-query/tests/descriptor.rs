@@ -650,22 +650,57 @@ fn query_with_variants() {
     assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
     let d = describe_named(&catalog(), &file.queries[0]).expect("described");
     let dy = d.dynamic.as_ref().expect("variants");
-    assert_eq!(dy.conditions, vec!["status"]);
+    // A `WHERE` block is a guard (decision 0004): not a variant.
+    assert!(dy.conditions.is_empty());
+    assert_eq!(dy.guards, vec!["status"]);
     assert_eq!(dy.choices[0].labels, vec!["by_title", "recent"]);
-    assert_eq!(dy.variants.len(), 4);
+    assert_eq!(dy.variants.len(), 2);
     let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         squash(&dy.variants[0].sql),
-        "SELECT id, title FROM pages WHERE site = $1 ORDER BY title LIMIT $2"
+        "SELECT id, title FROM pages WHERE site = $1 AND ($2::\"public\".\"status\" IS NULL OR (status = $2)) ORDER BY title LIMIT $3"
     );
-    assert_eq!(dy.variants[0].params, vec!["site", "limit"]);
-    assert_eq!(
-        squash(&dy.variants[3].sql),
-        "SELECT id, title FROM pages WHERE site = $1 AND status = $2 ORDER BY creation_date DESC LIMIT $3"
-    );
+    assert_eq!(dy.variants[0].params, vec!["site", "status", "limit"]);
+    assert_eq!(d.sql, dy.variants[0].sql);
     let status = d.params.iter().find(|p| p.name == "status").unwrap();
     assert_eq!(status.nullable, NullabilityDesc::Nullable);
     assert_eq!(d.cardinality, Cardinality::Many);
+}
+
+#[test]
+fn guards_and_variant_blocks() {
+    let d = |sql: &str| {
+        let file = parse_query_file(&format!("-- name: q\n{sql};\n"));
+        assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+        describe_named(&catalog(), &file.queries[0]).expect("described")
+    };
+    // Outside a `WHERE` (a join), a block makes variants.
+    let q = d(
+        "SELECT p.id FROM pages p [[ JOIN tags t ON t.page_id = p.id AND t.tag = $tag ]] WHERE p.site = $site",
+    );
+    let dy = q.dynamic.as_ref().unwrap();
+    assert_eq!(
+        (dy.conditions.clone(), dy.variants.len()),
+        (vec!["tag".to_string()], 2)
+    );
+    // Not a whole conjunct: a variant too.
+    let q = d("SELECT id FROM pages WHERE site = 1 OR title = 'x' [[ AND status = $s ]]");
+    assert_eq!(q.dynamic.as_ref().unwrap().conditions, ["s"]);
+    // Guards at any level, parenthesized, in a subquery.
+    let q = d(
+        "SELECT id FROM pages p WHERE EXISTS (SELECT 1 FROM tags t WHERE t.page_id = p.id [[ AND (t.tag = $tag) ]])",
+    );
+    assert_eq!(q.dynamic.as_ref().unwrap().guards, ["tag"]);
+    // A key fixed by a guard: absent, every row; the cardinality is `many`.
+    let q = d("SELECT title FROM pages WHERE true [[ AND id = $id ]]");
+    assert_eq!(q.cardinality, Cardinality::Many);
+    // Sixteen filters: one variant, checked once.
+    let filters: String = (0..16)
+        .map(|i| format!(" [[ AND site <> $s{i} ]]"))
+        .collect();
+    let q = d(&format!("SELECT id FROM pages WHERE true{filters}"));
+    assert_eq!(q.dynamic.as_ref().unwrap().variants.len(), 1);
+    assert_eq!(q.params.len(), 16);
 }
 
 #[test]
@@ -680,6 +715,10 @@ fn rejected_variants() {
     // An error in a variant is reported with the variant as a hint.
     let file =
         parse_query_file("-- name: q\nSELECT id FROM pages WHERE true [[ AND nope = $x ]];\n");
+    let errs = describe_named(&catalog(), &file.queries[0]).unwrap_err();
+    assert_eq!(errs[0].code, "column-not-found", "{errs:?}");
+    let file =
+        parse_query_file("-- name: q\nSELECT id FROM pages p [[ JOIN tags t ON t.nope = $x ]];\n");
     let errs = describe_named(&catalog(), &file.queries[0]).unwrap_err();
     assert!(
         errs[0]

@@ -860,6 +860,12 @@ Additions (2026-11-29, siren adoption — `docs/adoption/siren.md`):
   index backing a constraint renames it); views bound to the relations
   they read (they follow a rename, block a `DROP` without `CASCADE`), as
   are defaults to the sequence they draw from.
+- `WHERE` blocks as guards (decision 0004, accepted): a block that is a
+  whole conjunct of a `WHERE`/`HAVING` is sent as
+  `($n::type IS NULL OR (…))` in every variant instead of doubling them;
+  the guarded text is described again and gives the columns and the
+  widest cardinality. Oracle `tests/guards.rs`: an absent guard leaves no
+  trace in the plan, a provided one uses its index. siren gap 2.
 - Variants: the structure is read statement by statement (two queries of
   a file may name a choice alike); a block may follow any expression
   (`SET at = now() [[ , note = $note ]]`), `[[` being only an array

@@ -152,9 +152,18 @@ LIMIT $limit;
   names in the same order: every occurrence takes the option chosen, each
   with its own text (`{{ t: a = stock | b = sales }}` then
   `{{ t: a = stock_next | b = sales_next }}`).
-- Each combination is a **variant**, described at compile time (at most
-  256); all must return the same columns. An error in a variant is
-  reported at its position, with the variant as a note.
+- A block that is a whole conjunct of a `WHERE` or `HAVING` (at any
+  level, a subquery's included) is a **guard**, not a variant: it is sent
+  as `AND ($n::type IS NULL OR (predicate))`, in every variant. PostgreSQL
+  plans each execution with its values and folds an absent guard away, so
+  the plan is the one the variant would have had, from one text checked
+  once ([decision 0004](https://github.com/Creatiwity/pgzest/blob/main/docs/decisions/0004-where-blocks.md)).
+  A search with twenty optional filters is one query.
+- Any other block (in a `JOIN`, the projection, `ORDER BY`, under an
+  `OR`), and each choice, makes **variants**: each combination is described
+  at compile time (at most 256); all must return the same columns. An
+  error in a variant is reported at its position, with the variant as a
+  note.
 - At run time, the generated function picks the variant with an
   exhaustive `match`; no SQL is composed.
 - `[[` inside an array constructor (`ARRAY[[1, 2], [3, 4]]`) does not

@@ -99,8 +99,11 @@ pub struct ExpandedSql {
 pub struct Dynamic {
     /// Positions in [`NamedQuery::text`].
     pub structure: crate::dynamic::Structure,
-    /// Parameter deciding each block, in block order.
+    /// Parameter deciding each variant block, in block order (guards
+    /// aside).
     pub conditions: Vec<String>,
+    /// Parameter of each guard block (decision 0004), in block order.
+    pub guards: Vec<String>,
 }
 
 /// A named query, as written in the file.
@@ -158,8 +161,7 @@ impl NamedQuery {
         let excluded = |r: &Range<usize>| {
             self.dynamic.as_ref().is_some_and(|d| {
                 d.structure
-                    .blocks
-                    .iter()
+                    .variant_blocks()
                     .zip(&sel.blocks)
                     .any(|(b, keep)| !keep && b.inner.contains(&(r.start - base)))
             })
@@ -194,6 +196,64 @@ impl NamedQuery {
         }
         sql.push_str(&text[cursor..]);
         (text, sql, order)
+    }
+
+    /// SQL sent for variant `sel`: [`Self::variant`]'s, each guard block
+    /// written `($n::type IS NULL OR (predicate))` (decision 0004). `cast`
+    /// gives the type of a guard's parameter, as established by the
+    /// analysis.
+    pub fn sent_sql(
+        &self,
+        sel: &crate::dynamic::Selection,
+        cast: &dyn Fn(&str) -> String,
+    ) -> String {
+        let (text, sql, order) = self.variant(sel);
+        let (Some(d), Params::Named(params)) = (&self.dynamic, &self.params) else {
+            return sql;
+        };
+        if d.guards.is_empty() {
+            return sql;
+        }
+        let base = self.sql_range.start;
+        let excluded = |r: &Range<usize>| {
+            d.structure
+                .variant_blocks()
+                .zip(&sel.blocks)
+                .any(|(b, keep)| !keep && b.inner.contains(&(r.start - base)))
+        };
+        let number = |name: &str| order.iter().position(|o| o == name).map_or(0, |k| k + 1);
+        // (start, end, replacement) in `text`; an insertion sorts before a
+        // replacement starting at the same place.
+        let mut edits: Vec<(usize, usize, String)> = params
+            .iter()
+            .flat_map(|p| p.occurrences.iter().map(move |r| (r, p.name.as_str())))
+            .filter(|(r, _)| !excluded(r))
+            .map(|(r, name)| (r.start - base, r.end - base, format!("${}", number(name))))
+            .collect();
+        for (b, name) in d
+            .structure
+            .blocks
+            .iter()
+            .filter_map(|b| b.guard.as_ref())
+            .zip(&d.guards)
+        {
+            edits.push((
+                b.start,
+                b.start,
+                format!("(${}::{} IS NULL OR (", number(name), cast(name)),
+            ));
+            edits.push((b.end, b.end, "))".into()));
+        }
+        edits.sort_by_key(|(s, e, _)| (*s, *e));
+        let mut out = String::with_capacity(text.len() + 32 * d.guards.len());
+        let mut cursor = 0;
+        for (s, e, r) in edits {
+            out.push_str(&text[cursor..s]);
+            out.push_str(&r);
+            cursor = e;
+        }
+        out.push_str(&text[cursor..]);
+        out
     }
 
     fn unmarked_text(&self) -> String {
@@ -596,19 +656,24 @@ impl FileParser<'_> {
         let text = expanded.as_ref().map_or(sql.as_str(), |e| e.sql.as_str());
         let dynamic = match crate::dynamic::structure(text) {
             Ok(s) if s.is_empty() => None,
-            Ok(s) => match dynamic_conditions(&name, &s, &params, body.start) {
-                Ok(conditions) => Some(Dynamic {
-                    structure: s,
-                    conditions,
-                }),
-                Err((r, msg)) => {
-                    self.diagnostics.push(
-                        Diagnostic::error(codes::QUERY_HEADER_INVALID, msg)
-                            .with_span(span(to_file(r.start + body.start..r.end + body.start))),
-                    );
-                    return;
+            Ok(mut s) => {
+                crate::dynamic::mark_guards(&mut s, &blank_optional_markers(text));
+                let decided = dynamic_conditions(&name, &mut s, &params, body.start);
+                match decided {
+                    Ok(Decided { conditions, guards }) => Some(Dynamic {
+                        structure: s,
+                        conditions,
+                        guards,
+                    }),
+                    Err((r, msg)) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(codes::QUERY_HEADER_INVALID, msg)
+                                .with_span(span(to_file(r.start + body.start..r.end + body.start))),
+                        );
+                        return;
+                    }
                 }
-            },
+            }
             Err((r, msg)) => {
                 self.diagnostics.push(
                     Diagnostic::error(codes::QUERY_HEADER_INVALID, msg)
@@ -772,10 +837,10 @@ fn report_duplicates(queries: &mut Vec<NamedQuery>, diagnostics: &mut Vec<Diagno
 /// without a `?` marker; a bounded number of variants.
 fn dynamic_conditions(
     query: &str,
-    s: &crate::dynamic::Structure,
+    s: &mut crate::dynamic::Structure,
     params: &Params,
     base: usize,
-) -> Result<Vec<String>, (Range<usize>, String)> {
+) -> Result<Decided, (Range<usize>, String)> {
     let named: &[NamedParam] = match params {
         Params::Named(p) => p,
         Params::None => &[],
@@ -837,6 +902,27 @@ fn dynamic_conditions(
             }
         }
     }
+    // A parameter deciding a block that is not a guard decides its guards
+    // too: they all become variant blocks, as one.
+    for (i, c) in conditions.iter().enumerate() {
+        if s.blocks[i].guard.is_none() {
+            for (j, d) in conditions.iter().enumerate() {
+                if d == c {
+                    s.blocks[j].guard = None;
+                }
+            }
+        }
+    }
+    let mut guards = Vec::new();
+    let mut variant_conditions = Vec::new();
+    for (i, c) in conditions.into_iter().enumerate() {
+        if s.blocks[i].guard.is_some() {
+            guards.push(c);
+        } else {
+            variant_conditions.push(c);
+        }
+    }
+    let conditions = variant_conditions;
     let n = crate::dynamic::variant_count(s);
     if n > crate::dynamic::MAX_VARIANTS {
         let r = s
@@ -851,7 +937,13 @@ fn dynamic_conditions(
             ),
         ));
     }
-    Ok(conditions)
+    Ok(Decided { conditions, guards })
+}
+
+/// Parameters of the blocks: those making variants, those sent as guards.
+struct Decided {
+    conditions: Vec<String>,
+    guards: Vec<String>,
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -859,7 +951,7 @@ fn dynamic_conditions(
 /// Reference variant: all blocks, the first option of each choice.
 pub fn reference_selection(s: &crate::dynamic::Structure) -> crate::dynamic::Selection {
     crate::dynamic::Selection {
-        blocks: vec![true; s.blocks.len()],
+        blocks: vec![true; s.variant_blocks().count()],
         choices: vec![0; s.choices.len()],
     }
 }

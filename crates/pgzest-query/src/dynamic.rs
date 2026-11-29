@@ -34,6 +34,10 @@ pub struct Block {
     /// From the first `[` to the last `]`.
     pub range: Range<usize>,
     pub inner: Range<usize>,
+    /// A whole conjunct of a `WHERE`/`HAVING`, sent as a guard (decision
+    /// 0004): always in the text, not a variant. The range is that of the
+    /// predicate, after the leading `AND`.
+    pub guard: Option<Range<usize>>,
 }
 
 /// One option of a choice: `label = body`.
@@ -71,6 +75,11 @@ impl Structure {
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty() && self.choices.is_empty()
     }
+
+    /// Blocks that make variants (guards aside), in order.
+    pub fn variant_blocks(&self) -> impl Iterator<Item = &Block> {
+        self.blocks.iter().filter(|b| b.guard.is_none())
+    }
 }
 
 /// Structure error, positioned in the analyzed text.
@@ -85,6 +94,27 @@ fn snake(s: &str) -> bool {
 /// Blocks and choices of `sql`. Nothing is recognized inside a string or a
 /// comment; `[[` after an expression (array subscript, `ARRAY[[`) does not
 /// open a block.
+/// Marks as guards the blocks of `s` that are a whole conjunct of a
+/// `WHERE`/`HAVING` in `rendered` (the text with every block in, markers
+/// blanked; same positions as the one `s` was read from).
+pub fn mark_guards(s: &mut Structure, rendered: &str) {
+    if s.blocks.is_empty() {
+        return;
+    }
+    let Ok(outcome) = pgzest_parser::parse_at_with_outcome(rendered, 0) else {
+        return;
+    };
+    if !outcome.skipped.is_empty() {
+        return;
+    }
+    let conjuncts = crate::guard::conjuncts(&outcome.statements);
+    for b in &mut s.blocks {
+        b.guard = crate::guard::predicate(&rendered[b.inner.clone()])
+            .map(|r| r.start + b.inner.start..r.end + b.inner.start)
+            .filter(|p| crate::guard::is_conjunct(rendered, p, &conjuncts));
+    }
+}
+
 pub fn structure(sql: &str) -> Result<Structure, StructureError> {
     let index = LineIndex::new(sql);
     let Ok(raw) = Tokenizer::new(&PostgreSqlDialect {}, sql)
@@ -185,6 +215,7 @@ pub fn structure(sql: &str) -> Result<Structure, StructureError> {
             out.blocks.push(Block {
                 range: at..end,
                 inner: at + 2..toks[close].1,
+                guard: None,
             });
             i = close + 2;
             continue;
@@ -340,7 +371,8 @@ pub fn structure(sql: &str) -> Result<Structure, StructureError> {
     Ok(out)
 }
 
-/// Combination: included blocks, selected option of each choice.
+/// Combination: included blocks (variant blocks only, guards are always
+/// in), selected option of each choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub blocks: Vec<bool>,
@@ -358,7 +390,12 @@ pub fn render(sql: &str, s: &Structure, sel: &Selection) -> String {
             }
         }
     };
-    for (block, keep) in s.blocks.iter().zip(&sel.blocks) {
+    let mut keeps = sel.blocks.iter();
+    for block in &s.blocks {
+        let keep = match block.guard {
+            Some(_) => &true,
+            None => keeps.next().unwrap_or(&false),
+        };
         if *keep {
             blank(&(block.range.start..block.inner.start));
             blank(&(block.inner.end..block.range.end));
@@ -386,7 +423,7 @@ pub fn render(sql: &str, s: &Structure, sel: &Selection) -> String {
 /// All combinations, in index order: blocks in the low bits (block 0 =
 /// bit 0), then choices in mixed radix.
 pub fn selections(s: &Structure) -> Vec<Selection> {
-    let n_blocks = s.blocks.len();
+    let n_blocks = s.variant_blocks().count();
     let radices: Vec<usize> = s.choices.iter().map(|c| c.alternatives.len()).collect();
     let total = (1usize << n_blocks) * radices.iter().product::<usize>();
     (0..total)
@@ -410,7 +447,7 @@ pub fn selections(s: &Structure) -> Vec<Selection> {
 pub fn variant_count(s: &Structure) -> usize {
     s.choices.iter().fold(
         1usize
-            .checked_shl(s.blocks.len() as u32)
+            .checked_shl(s.variant_blocks().count() as u32)
             .unwrap_or(usize::MAX),
         |n, c| n.saturating_mul(c.alternatives.len()),
     )

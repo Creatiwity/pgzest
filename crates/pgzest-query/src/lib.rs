@@ -9,6 +9,7 @@
 pub mod descriptor;
 pub mod dynamic;
 pub(crate) mod file;
+mod guard;
 mod line_index;
 
 pub use descriptor::{

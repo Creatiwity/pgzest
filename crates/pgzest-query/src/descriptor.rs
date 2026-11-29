@@ -65,6 +65,10 @@ pub struct DynamicDesc {
     /// the block, the column is left alone; provided, it may be set to NULL.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nullable_conditions: Vec<String>,
+    /// Parameters of the `WHERE` blocks sent as guards (decision 0004):
+    /// optional, in every variant, `($n IS NULL OR (…))`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -236,6 +240,74 @@ pub fn describe_named(
             }
             p.nullable = NullabilityDesc::Nullable;
         }
+        if dynamic.guards.contains(&p.name) {
+            p.nullable = NullabilityDesc::Nullable;
+        }
+    }
+    // Guards: the SQL sent, then that text itself checked (its `IS NULL`
+    // tests typed by the casts the analysis established).
+    if !dynamic.guards.is_empty() {
+        let types: std::collections::HashMap<String, String> = d
+            .params
+            .iter()
+            .map(|p| {
+                let q = parse_qualified(&p.ty.pg);
+                let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+                let ty = q.map_or_else(
+                    || p.ty.pg.clone(),
+                    |q| format!("{}.{}", quote(&q.schema), quote(&q.name)),
+                );
+                (p.name.clone(), ty)
+            })
+            .collect();
+        let cast = |name: &str| types.get(name).cloned().unwrap_or_default();
+        for (sel, v) in selections.iter().zip(variants.iter_mut()) {
+            v.sql = q.sent_sql(sel, &cast);
+        }
+        d.sql = q.sent_sql(&reference, &cast);
+        let check = pgzest_parser::parse_at_with_outcome(&d.sql, 0)
+            .ok()
+            .filter(|o| o.skipped.is_empty())
+            .and_then(|o| {
+                describe(
+                    catalog,
+                    &q.name,
+                    &o.statements,
+                    d.sql.clone(),
+                    None,
+                    q.cardinality,
+                    whole.clone(),
+                )
+                .ok()
+            });
+        // What the guarded text returns is what runs: its columns (a guard
+        // narrows nothing) and the widest cardinality.
+        let same = check.filter(|c| {
+            c.columns.len() == d.columns.len()
+                && c.columns
+                    .iter()
+                    .zip(&d.columns)
+                    .all(|(a, b)| a.name == b.name && a.ty == b.ty)
+                && c.params.len() == d.params.len()
+                && c.params.iter().zip(&d.params).all(|(a, b)| a.ty == b.ty)
+        });
+        if let Some(c) = &same {
+            d.columns = c.columns.clone();
+            d.cardinality = match (d.cardinality, c.cardinality) {
+                (Cardinality::Many, _) | (_, Cardinality::Many) => Cardinality::Many,
+                (Cardinality::Optional, _) | (_, Cardinality::Optional) => Cardinality::Optional,
+                (x, _) => x,
+            };
+        }
+        if same.is_none() {
+            return Err(vec![
+                Diagnostic::error(
+                    codes::QUERY_NOT_DESCRIBABLE,
+                    "the guarded form of the `WHERE` blocks does not describe like the query (a gap of pgzest: please report it)",
+                )
+                .with_span(whole),
+            ]);
+        }
     }
     d.dynamic = Some(DynamicDesc {
         conditions: dynamic.conditions.clone(),
@@ -250,6 +322,7 @@ pub fn describe_named(
             .collect(),
         variants,
         nullable_conditions,
+        guards: dynamic.guards.clone(),
     });
     Ok(d)
 }

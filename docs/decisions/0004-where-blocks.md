@@ -1,6 +1,8 @@
 # 0004 — `WHERE` blocks beyond 256 variants
 
-- **Status**: proposed, 2026-11-29
+- **Status**: accepted (option D), 2026-11-29; done the same day
+  (`crates/pgzest-query/src/guard.rs`, oracle
+  `crates/pgzest-oracle/tests/guards.rs`)
 - **Context**: siren adoption, gap 2 (`docs/adoption/siren.md`); PLAN.md P6
   (variant queries); principle "no SQL is composed at run time"
 

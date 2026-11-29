@@ -129,6 +129,7 @@ oracle: oracle-up ## Check the analysis against PostgreSQL 18 (report: crates/pg
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest-oracle --test precedence -- --ignored
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest-oracle --test migrations -- --ignored
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest-oracle --test scripts -- --ignored
+	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest-oracle --test guards -- --ignored
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest-oracle --test instrument -- --ignored
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest --test dev -- --ignored
 	PGZEST_ORACLE_URL=$(ORACLE_URL) $(CARGO) test -p pgzest --test db_check -- --ignored
