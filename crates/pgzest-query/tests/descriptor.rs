@@ -472,6 +472,69 @@ fn variants_are_rendered_statement_by_statement() {
 }
 
 #[test]
+fn array_elements_take_the_nullability_of_their_column() {
+    let elements = |d: &Descriptor, name: &str| {
+        d.params
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("${name}"))
+            .elements
+    };
+    let nullable = Some(NullabilityDesc::Nullable);
+    // siren's batch upsert: one array per column.
+    let d = one(
+        "INSERT INTO pages (slug, title, site, path, creation_date) \
+         SELECT * FROM unnest($slugs::text[], $titles::text[], $sites::int[], $paths::text[], $dates::timestamptz[]) \
+         ON CONFLICT (slug) DO NOTHING",
+    );
+    assert_eq!(elements(&d, "slugs"), None);
+    assert_eq!(elements(&d, "dates"), nullable);
+    // Named columns of an aliased `unnest`.
+    let d = one(
+        "INSERT INTO pages (slug, title, site, path, creation_date) \
+         SELECT u.s, u.t, 1, u.p, u.d FROM unnest($s::text[], $t::text[], $p::text[], $d::timestamptz[]) AS u(s, t, p, d)",
+    );
+    assert_eq!(elements(&d, "t"), None);
+    assert_eq!(elements(&d, "d"), nullable);
+    // Batch update.
+    let d = one("UPDATE pages SET creation_date = u.d, title = u.t \
+         FROM unnest($ids::bigint[], $ds::timestamptz[], $ts::text[]) AS u(id, d, t) WHERE pages.id = u.id");
+    assert_eq!(elements(&d, "ids"), None);
+    assert_eq!(elements(&d, "ds"), nullable);
+    assert_eq!(elements(&d, "ts"), None);
+    // `$x?` is about the array, not its elements.
+    let d = one("SELECT id FROM pages WHERE ($ids?::bigint[] IS NULL OR id = ANY($ids))");
+    assert_eq!(elements(&d, "ids"), None);
+    // A scalar parameter in `INSERT … SELECT` takes its column's nullability.
+    let d = one(
+        "INSERT INTO pages (slug, title, site, path, creation_date) SELECT $slug, 't', 1, 'p', $date",
+    );
+    assert_eq!(
+        d.params.iter().find(|p| p.name == "date").unwrap().nullable,
+        NullabilityDesc::Nullable
+    );
+}
+
+#[test]
+fn a_block_setting_a_nullable_column_may_set_it_to_null() {
+    let d = one(
+        "UPDATE pages SET slug = $slug [[ , creation_date = $date ]] [[ , title = $title ]] WHERE id = $id",
+    );
+    let dy = d.dynamic.as_ref().expect("variants");
+    // `creation_date` is nullable: `$date` may be provided as NULL.
+    assert_eq!(dy.nullable_conditions, ["date"]);
+    for p in ["date", "title"] {
+        let p = d.params.iter().find(|x| x.name == p).unwrap();
+        assert_eq!(
+            p.nullable,
+            NullabilityDesc::Nullable,
+            "optional: {}",
+            p.name
+        );
+    }
+}
+
+#[test]
 fn utility_statements() {
     let ok = describe(
         "-- name: a :none\nANALYZE {{ t: p = pages | t = tags }};\n\

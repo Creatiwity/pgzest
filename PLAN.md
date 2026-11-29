@@ -861,7 +861,16 @@ Additions (2026-11-29, siren adoption — `docs/adoption/siren.md`):
   they read (they follow a rename, block a `DROP` without `CASCADE`), as
   are defaults to the sequence they draw from.
 - Variants: the structure is read statement by statement (two queries of
-  a file may name a choice alike).
+  a file may name a choice alike); a block may follow any expression
+  (`SET at = now() [[ , note = $note ]]`), `[[` being only an array
+  constructor after `ARRAY`.
+- Array parameters: an element feeding a nullable column through
+  `unnest($p)` (`INSERT … SELECT`, `UPDATE … FROM`) makes the parameter
+  `&[Option<T>]` (descriptor: `elements`); a scalar parameter of an
+  `INSERT … SELECT` list takes its column's nullability. A block assigning
+  a nullable column gives `Option<Option<T>>` (descriptor:
+  `nullable_conditions`): absent, the column is left alone; `Some(None)`
+  sets NULL.
 
 Remaining:
 - Fragments in a hand-written `CREATE FUNCTION … AS $$…$$`: not

@@ -223,6 +223,62 @@ async fn generated_queries_run() {
         plan.join("\n")
     );
 
+    // Batch upsert, one array per column: nullable columns take
+    // `Option` elements.
+    let upserted = queries::etablissements::upsert_etablissements(
+        &client,
+        queries::etablissements::UpsertEtablissementsParams {
+            sirets: &["12345678900011".to_string(), "55555555500055".to_string()],
+            noms: &["Alpha bis".to_string(), "Epsilon".to_string()],
+            effectifs: &[Some(4), None],
+            ouverts: &[None, Some(day)],
+        },
+    )
+    .await
+    .expect("upsert_etablissements");
+    assert_eq!(upserted, 2);
+    let by_siret = |siret: &'static str| {
+        let client = &client;
+        async move {
+            queries::etablissements::etablissement_by_siret(
+                client,
+                queries::etablissements::EtablissementBySiretParams { siret },
+            )
+            .await
+            .expect("etablissement_by_siret")
+            .expect("the row exists")
+        }
+    };
+    let alpha = by_siret("12345678900011").await;
+    assert_eq!((alpha.effectif, alpha.ouvert), (Some(4), None));
+
+    // Patch: absent leaves the column alone, `Some(None)` sets it to NULL.
+    let patched = queries::etablissements::patch_etablissement(
+        &client,
+        queries::etablissements::PatchEtablissementParams {
+            effectif: Some(None),
+            ouvert: None,
+            siret: "55555555500055",
+        },
+    )
+    .await
+    .expect("patch_etablissement");
+    assert_eq!(patched, 1);
+    let epsilon = by_siret("55555555500055").await;
+    assert_eq!((epsilon.effectif, epsilon.ouvert), (None, Some(day)));
+    queries::etablissements::patch_etablissement(
+        &client,
+        queries::etablissements::PatchEtablissementParams {
+            effectif: Some(Some(7)),
+            ouvert: Some(None),
+            siret: "55555555500055",
+        },
+    )
+    .await
+    .expect("patch_etablissement");
+    let epsilon = by_siret("55555555500055").await;
+    assert_eq!((epsilon.effectif, epsilon.ouvert), (Some(7), None));
+
     // Whole-table replacement (`:script`): the staging rows become the
     // table, swapped in under the old names in one transaction.
     let copied = queries::etablissements::load_staging(

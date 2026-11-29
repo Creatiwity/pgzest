@@ -60,6 +60,11 @@ pub struct DynamicDesc {
     pub choices: Vec<ChoiceDesc>,
     /// SQL and parameters (in `$1…$n` order) of each variant, by index.
     pub variants: Vec<VariantDesc>,
+    /// Conditions whose provided value may itself be NULL: the block
+    /// assigns it to a nullable column (`[[ , note = $note ]]`). Absent from
+    /// the block, the column is left alone; provided, it may be set to NULL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nullable_conditions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +145,11 @@ pub struct ParamDesc {
     #[serde(rename = "type")]
     pub ty: TypeDesc,
     pub nullable: NullabilityDesc,
+    /// Array parameter whose elements may be NULL (`nullable`): an element
+    /// of `unnest($p)` feeds a nullable column. Absent: elements expected
+    /// non-null. `nullable` is about the array itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elements: Option<NullabilityDesc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,8 +226,14 @@ pub fn describe_named(
             (c, _) => c,
         };
     }
+    // A condition is optional (absent = block left out); its value keeps
+    // the nullability of its use.
+    let mut nullable_conditions = Vec::new();
     for p in d.params.iter_mut() {
         if dynamic.conditions.contains(&p.name) {
+            if p.nullable == NullabilityDesc::Nullable {
+                nullable_conditions.push(p.name.clone());
+            }
             p.nullable = NullabilityDesc::Nullable;
         }
     }
@@ -233,6 +249,7 @@ pub fn describe_named(
             })
             .collect(),
         variants,
+        nullable_conditions,
     });
     Ok(d)
 }
@@ -564,6 +581,8 @@ fn describe(
                 name: pname,
                 ty: type_desc(ty, Vec::new()),
                 nullable: p.nullable.into(),
+                elements: (p.elements == Nullability::Nullable)
+                    .then_some(NullabilityDesc::Nullable),
             }),
             _ => errors.push(
                 Diagnostic::error(

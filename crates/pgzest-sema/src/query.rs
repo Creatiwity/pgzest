@@ -592,6 +592,22 @@ impl<'c> Analyzer<'c> {
                 .collect::<Result<_, SemaError>>()?;
         }
         let mut source = Source::new(t.alias.as_ref().map(|a| a.value.clone()).or(name), columns);
+        // `unnest($p, …)`: each column yields the elements of a parameter.
+        if let TableSource::Function { name, args, .. } = &t.source
+            && matches!(split_name(name), (None | Some("pg_catalog"), "unnest"))
+            && source.columns.len() >= args.len()
+        {
+            for (a, c) in args.iter().zip(&source.columns) {
+                let mut a = a;
+                while let ExprKind::Collate { expr, .. } | ExprKind::Cast { expr, .. } = &a.kind {
+                    a = expr;
+                }
+                if let ExprKind::Parameter(p) = &a.kind {
+                    self.element_columns
+                        .push((source.name.clone(), c.name.clone(), p.clone()));
+                }
+            }
+        }
         if t.alias.is_none() {
             source.relation = rowtype.clone();
         }
@@ -884,6 +900,7 @@ impl<'c> Analyzer<'c> {
         }
         let t = self.expr(value, scope)?;
         self.param_nullability(value, column.nullable);
+        self.element_nullability(value, column.nullable);
         let Some(target) = &column.ty else {
             return Ok(());
         };
@@ -990,6 +1007,7 @@ impl<'c> Analyzer<'c> {
                 for c in targets.iter().take(cols.len()) {
                     self.check_writable(&rel, &c.name, "insert", q.span)?;
                 }
+                self.select_assigned(q, &targets);
                 if q.set_ops.is_empty() && q.values.is_empty() {
                     for ((o, item), c) in cols.iter_mut().zip(&q.columns).zip(&targets) {
                         if let (SelectItem::Expr { expr, .. }, Some(t)) = (item, &c.ty)
@@ -1051,6 +1069,46 @@ impl<'c> Analyzer<'c> {
             false,
             true,
         )
+    }
+
+    /// `INSERT … SELECT`: each selected value is assigned to its target
+    /// column, so a parameter (or an element of `unnest($p)`) takes that
+    /// column's nullability, as in `VALUES`.
+    fn select_assigned(&mut self, q: &pgzest_ast::stmt::SelectStmt, targets: &[Column]) {
+        if !q.set_ops.is_empty() || !q.values.is_empty() {
+            return;
+        }
+        // `SELECT * FROM unnest($a, $b)`: one column per parameter, in order.
+        if let [SelectItem::Wildcard] = q.columns.as_slice() {
+            if let ([t], []) = (q.from.as_slice(), q.joins.as_slice())
+                && let TableSource::Function { name, args, .. } = &t.source
+                && matches!(split_name(name), (None | Some("pg_catalog"), "unnest"))
+            {
+                for (a, c) in args.iter().zip(targets) {
+                    let mut a = a;
+                    while let ExprKind::Collate { expr, .. } | ExprKind::Cast { expr, .. } = &a.kind
+                    {
+                        a = expr;
+                    }
+                    if let ExprKind::Parameter(p) = &a.kind {
+                        self.element_param_nullability(&p.clone(), c.nullable);
+                    }
+                }
+            }
+            return;
+        }
+        if q.columns
+            .iter()
+            .any(|i| !matches!(i, SelectItem::Expr { .. }))
+        {
+            return;
+        }
+        for (item, c) in q.columns.iter().zip(targets) {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.param_nullability(expr, c.nullable);
+                self.element_nullability(expr, c.nullable);
+            }
+        }
     }
 
     fn assignment(

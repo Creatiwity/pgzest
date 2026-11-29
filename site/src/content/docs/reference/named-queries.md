@@ -138,7 +138,10 @@ LIMIT $limit;
 
 - `[[ … ]]`: included if its parameter is provided (`Option<T>` in Rust).
   A block depends on **a single** parameter, used only in blocks, without
-  `?`; a two-value filter is written as two blocks.
+  `?`; a two-value filter is written as two blocks. A block assigning its
+  parameter to a nullable column is a partial update:
+  `UPDATE t SET at = now() [[ , note = $note ]]` takes `Option<Option<T>>`,
+  `None` leaving `note` alone and `Some(None)` setting it to NULL.
 - `{{ name: a = … | b = … }}`: a choice, a Rust enum
   (`OrdersPageSort::Recent`). An alternative contains no parameter.
   A choice may stand where an identifier is expected: it is how one query
@@ -154,9 +157,10 @@ LIMIT $limit;
   reported at its position, with the variant as a note.
 - At run time, the generated function picks the variant with an
   exhaustive `match`; no SQL is composed.
-- `[[` after an expression (subscript or array constructor, `ARRAY[[`)
-  does not open a block; nothing is recognized inside a string or a
-  comment. No block inside a block, nor a choice inside a block.
+- `[[` inside an array constructor (`ARRAY[[1, 2], [3, 4]]`) does not
+  open a block: SQL writes `[[` nowhere else (there is no `x[[…]]`
+  subscript). Nothing is recognized inside a string or a comment. No
+  block inside a block, nor a choice inside a block.
 
 ## Scripts
 

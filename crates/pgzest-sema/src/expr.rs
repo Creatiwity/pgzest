@@ -38,6 +38,10 @@ pub struct Param {
     /// NULL accepted? Established when the parameter is assigned to a column
     /// (which is `NOT NULL` or not); unknown otherwise.
     pub nullable: Nullability,
+    /// Array parameter: NULL accepted as an element? Established when an
+    /// element (a column of `unnest($p)`) is assigned to a column; unknown
+    /// otherwise.
+    pub elements: Nullability,
 }
 
 /// Analyzer of a statement: type system, search path, parameters
@@ -60,6 +64,9 @@ pub struct Analyzer<'c> {
     /// Resolved function calls: the call's position and the overload
     /// PostgreSQL would pick.
     pub call_refs: Vec<CallRef>,
+    /// Columns of `unnest($p, …)` in `FROM`: (source name, column, the
+    /// parameter whose elements it yields).
+    pub(crate) element_columns: Vec<(Option<String>, String, String)>,
 }
 
 /// A function call as resolved: the function, the argument types of the
@@ -257,6 +264,7 @@ impl<'c> Analyzer<'c> {
             var_refs: Vec::new(),
             column_refs: Vec::new(),
             call_refs: Vec::new(),
+            element_columns: Vec::new(),
         }
     }
 
@@ -271,6 +279,7 @@ impl<'c> Analyzer<'c> {
                     name: format!("${i}"),
                     ty: None,
                     nullable: Nullability::Unknown,
+                    elements: Nullability::Unknown,
                 });
             }
             return n - 1;
@@ -282,6 +291,7 @@ impl<'c> Analyzer<'c> {
                     name: name.to_string(),
                     ty: None,
                     nullable: Nullability::Unknown,
+                    elements: Nullability::Unknown,
                 });
                 self.params.len() - 1
             }
@@ -304,6 +314,47 @@ impl<'c> Analyzer<'c> {
             if self.params[i].nullable == Nullability::Unknown {
                 self.params[i].nullable = n;
             }
+        }
+    }
+
+    /// The value `e`, if it is a column of `unnest($p)`, is assigned with
+    /// this nullability: the elements of `$p` take it (an element feeding a
+    /// `NOT NULL` column cannot be NULL).
+    pub(crate) fn element_nullability(&mut self, e: &Expr, n: Nullability) {
+        let mut e = e;
+        while let ExprKind::Collate { expr, .. } | ExprKind::Cast { expr, .. } = &e.kind {
+            e = expr;
+        }
+        let ExprKind::Column(c) = &e.kind else {
+            return;
+        };
+        if c.schema.is_some() {
+            return;
+        }
+        let params: Vec<String> = self
+            .element_columns
+            .iter()
+            .filter(|(source, column, _)| {
+                *column == c.column.value
+                    && c.table
+                        .as_ref()
+                        .is_none_or(|t| source.as_deref() == Some(t.value.as_str()))
+            })
+            .map(|(_, _, p)| p.clone())
+            .collect();
+        if let [p] = params.as_slice() {
+            self.element_param_nullability(p, n);
+        }
+    }
+
+    /// Elements of the parameter `name` assigned with nullability `n`.
+    pub(crate) fn element_param_nullability(&mut self, name: &str, n: Nullability) {
+        if self.routine.is_some() {
+            return;
+        }
+        let i = self.param_index(name);
+        if self.params[i].elements == Nullability::Unknown {
+            self.params[i].elements = n;
         }
     }
 

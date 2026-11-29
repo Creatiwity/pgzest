@@ -59,6 +59,30 @@ fn types_nullability_cardinality() {
 }
 
 #[test]
+fn nullable_elements_and_patch_blocks() {
+    let code = generate(
+        "-- name: upsert_notes\n\
+         INSERT INTO notes (id, body, \"createdBy\", at)\n\
+         SELECT u.id, u.body, u.by, now() FROM unnest($ids::bigint[], $bodies::text[], $by::text[]) AS u(id, body, by);\n\n\
+         -- name: patch_note\n\
+         UPDATE notes SET at = now() [[ , \"createdBy\" = $by ]] [[ , body = $body ]] WHERE id = $id;\n",
+        &RustOptions::default(),
+    )
+    .expect("code");
+    for expected in [
+        "    pub ids: &'a [i64],",
+        "    pub bodies: &'a [String],",
+        // `createdBy` is nullable: so are the elements that feed it.
+        "    pub by: &'a [Option<String>],",
+        // Absent: left alone; `Some(None)`: set to NULL.
+        "    pub by: Option<Option<&'a str>>,",
+        "    pub body: Option<&'a str>,",
+    ] {
+        assert!(code.contains(expected), "{expected:?} expected:\n{code}");
+    }
+}
+
+#[test]
 fn utility_and_script() {
     // A choice repeated in several statements takes the same option.
     let code = generate(

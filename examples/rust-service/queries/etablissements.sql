@@ -10,6 +10,24 @@ SELECT @etablissement_columns FROM etablissements_staging
 ON CONFLICT (siret) DO UPDATE
 SET (@etablissement_columns) = ROW(@etablissement_columns(excluded));
 
+-- name: upsert_etablissements
+-- Batch upsert, one array per column: an element feeding a nullable
+-- column may be NULL (`&[Option<i32>]`), the others may not.
+INSERT INTO etablissements (@etablissement_columns)
+SELECT * FROM unnest($sirets::char(14)[], $noms::text[], $effectifs::int[], $ouverts::date[])
+ON CONFLICT (siret) DO UPDATE
+SET (@etablissement_columns) = ROW(@etablissement_columns(excluded));
+
+-- name: patch_etablissement :none
+-- Changes only what is provided; `Some(None)` sets a column to NULL.
+UPDATE etablissements SET nom = nom
+[[ , effectif = $effectif ]]
+[[ , ouvert = $ouvert ]]
+WHERE siret = $siret;
+
+-- name: etablissement_by_siret :optional
+SELECT nom, effectif, ouvert FROM etablissements WHERE siret = $siret;
+
 -- name: clear_staging
 DELETE FROM etablissements_staging;
 

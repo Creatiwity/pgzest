@@ -226,9 +226,17 @@ Never assumed:
   scalar subquery: it gives NULL when it returns no row, which a `GROUP
   BY` or a `LIMIT` can cause. `coalesce((SELECT count(*) …), 0)` makes it
   `T`;
-- **parameter**: assigned to a column (`VALUES`, `SET`), it takes that
-  column's nullability (`Option<T>` for a nullable column); elsewhere
-  (`WHERE id = $id`), it is expected non-null.
+- **parameter**: assigned to a column (`VALUES`, `SET`, the list of an
+  `INSERT … SELECT`), it takes that column's nullability (`Option<T>` for a
+  nullable column); elsewhere (`WHERE id = $id`), it is expected non-null;
+- **array parameter elements**: expected non-null (`&[T]`), unless an
+  element feeds a nullable column through `unnest($p)` (`INSERT … SELECT
+  … FROM unnest($a, $b)`, `UPDATE … FROM unnest(…) AS u(…)`): then
+  `&[Option<T>]`. `$p?` is about the array itself, not its elements;
+- **block parameter** (`[[ … ]]`): `Option<T>`, `None` leaving the block
+  out; a block assigning it to a nullable column
+  (`[[ , note = $note ]]`) gives `Option<Option<T>>`, where `Some(None)`
+  sets the column to NULL.
 
 ### Types
 
@@ -243,7 +251,7 @@ Never assumed:
 | `uuid` | `uuid::Uuid` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `date`, `time`, `timestamp`, `timestamptz` | `time::Date`, `time::Time`, `time::PrimitiveDateTime`, `time::OffsetDateTime` (or `chrono`) |
-| array `T[]` | `Vec<Option<T>>` (parameter: `&[T]`) |
+| array `T[]` | `Vec<Option<T>>` (parameter: `&[T]`, or `&[Option<T>]`, see above) |
 | project enum | generated Rust enum (PascalCase variants) |
 | domain | type of its base type |
 

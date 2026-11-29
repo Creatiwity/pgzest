@@ -113,41 +113,34 @@ pub fn structure(sql: &str) -> Result<Structure, StructureError> {
     };
 
     let mut out = Structure::default();
+    // Brackets of an `ARRAY[…]` constructor still open: the only place
+    // where SQL writes `[[` (`ARRAY[[1, 2], [3, 4]]`); PostgreSQL has no
+    // `x[[…]]` subscript.
+    let mut array_depth = 0usize;
     let mut i = 0;
     while i < toks.len() {
         let (tok, at) = (&toks[i].0, toks[i].1);
-        if adjacent(i, Token::LBracket, Token::LBracket) {
-            // Array subscript or constructor: `a[[`, `ARRAY[[`. The `]]`
-            // closing a previous block is not one.
-            let prev = toks[..i]
+        let after_array = || {
+            toks[..i]
                 .iter()
                 .rev()
                 .find(|t| significant(&t.0))
-                .filter(|t| !out.blocks.iter().any(|b| b.range.end == t.1 + 1))
-                .map(|t| &t.0);
-            let subscript = match prev {
-                Some(Token::Word(w)) => {
-                    w.quote_style.is_some()
-                        || w.value.eq_ignore_ascii_case("array")
-                        || !matches!(
-                            w.keyword,
-                            sqlparser::keywords::Keyword::AND
-                                | sqlparser::keywords::Keyword::OR
-                                | sqlparser::keywords::Keyword::WHERE
-                                | sqlparser::keywords::Keyword::BY
-                                | sqlparser::keywords::Keyword::SELECT
-                                | sqlparser::keywords::Keyword::ON
-                                | sqlparser::keywords::Keyword::HAVING
-                                | sqlparser::keywords::Keyword::NOT
-                        ) && w.keyword == sqlparser::keywords::Keyword::NoKeyword
-                }
-                Some(Token::RBracket | Token::RParen) => true,
-                _ => false,
-            };
-            if subscript {
+                .is_some_and(|t| matches!(&t.0, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("array")))
+        };
+        match tok {
+            Token::LBracket if array_depth > 0 || after_array() => {
+                array_depth += 1;
                 i += 1;
                 continue;
             }
+            Token::RBracket if array_depth > 0 => {
+                array_depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if adjacent(i, Token::LBracket, Token::LBracket) {
             // End: `]]` at the same bracket depth.
             let mut depth = 0i32;
             let mut j = i + 2;
@@ -155,9 +148,16 @@ pub fn structure(sql: &str) -> Result<Structure, StructureError> {
                 let Some((t, _)) = toks.get(j) else {
                     return Err((at..at + 2, "block `[[` without `]]`".into()));
                 };
+                let after_array = toks[..j]
+                    .iter()
+                    .rev()
+                    .find(|t| significant(&t.0))
+                    .is_some_and(|t| matches!(&t.0, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("array")));
                 match t {
                     Token::LBracket
-                        if adjacent(j, Token::LBracket, Token::LBracket) && depth == 0 =>
+                        if adjacent(j, Token::LBracket, Token::LBracket)
+                            && depth == 0
+                            && !after_array =>
                     {
                         return Err((
                             toks[j].1..toks[j].1 + 2,
@@ -451,6 +451,22 @@ mod tests {
     }
 
     #[test]
+    fn a_block_may_follow_any_expression() {
+        // `now() [[`, `x [[`: no subscript is written so in SQL.
+        let sql = "UPDATE t SET at = now() [[ , a = $a ]] [[ , b = $b ]] WHERE id = $id [[ AND x[1] = $x ]]";
+        let s = structure(sql).unwrap();
+        let inner: Vec<&str> = s.blocks.iter().map(|b| &sql[b.inner.clone()]).collect();
+        assert_eq!(inner, [" , a = $a ", " , b = $b ", " AND x[1] = $x "]);
+        // Inside a block, an array constructor stays one.
+        let sql = "SELECT 1 WHERE true [[ AND a = ARRAY[[1], [$a]] ]]";
+        let s = structure(sql).unwrap();
+        assert_eq!(
+            &sql[s.blocks[0].inner.clone()],
+            " AND a = ARRAY[[1], [$a]] "
+        );
+    }
+
+    #[test]
     fn a_repeated_choice_moves_as_one() {
         let sql = "SELECT {{ t: a = x | b = y }} FROM {{ t: a = x_next | b = y_next }}";
         let s = structure(sql).unwrap();
@@ -467,7 +483,7 @@ mod tests {
     fn arrays_and_strings_are_not_blocks() {
         for sql in [
             "SELECT ARRAY[[1,2],[3,4]]",
-            "SELECT a[[1]] FROM t",
+            "SELECT ARRAY[[[1]],[[2]]], array [ [1] ]",
             "SELECT '[[ x ]]', '{{ a: b = c | d = e }}' -- [[ ]]",
         ] {
             assert!(structure(sql).unwrap().is_empty(), "{sql}");

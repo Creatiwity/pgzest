@@ -363,15 +363,26 @@ impl Generator<'_> {
         // Parameters.
         let mut params = Vec::new();
         let mut lifetime = false;
+        let nullable_conditions: &[String] = d
+            .dynamic
+            .as_ref()
+            .map_or(&[], |dy| dy.nullable_conditions.as_slice());
         for p in &d.params {
-            let t = self.rust_type(&p.ty.pg)?;
+            let t = self.param_type(p)?;
             lifetime |= t.lifetime;
+            // A condition whose value may be NULL: `None` leaves the block
+            // out, `Some(None)` passes NULL.
+            let value = if nullable_conditions.contains(&p.name) {
+                format!("Option<{}>", t.borrowed)
+            } else {
+                t.borrowed
+            };
             let ty = match p.nullable {
                 // A parameter whose nullability is not established is
                 // expected non-null: NULL only makes sense where the query
                 // explicitly accepts it (nullable column).
-                NullabilityDesc::Nullable => format!("Option<{}>", t.borrowed),
-                NullabilityDesc::NonNull | NullabilityDesc::Unknown => t.borrowed,
+                NullabilityDesc::Nullable => format!("Option<{value}>"),
+                NullabilityDesc::NonNull | NullabilityDesc::Unknown => value,
             };
             params.push((field_ident(&p.name)?, ty));
         }
@@ -572,7 +583,14 @@ impl Generator<'_> {
                 (true, _) => format!("__c_{f}"),
             };
             if cond && dom {
-                let _ = writeln!(prelude, "    let __{f} = params.{f}.map({rt}::Domain);");
+                if dy.nullable_conditions.contains(&p.name) {
+                    let _ = writeln!(
+                        prelude,
+                        "    let __{f} = params.{f}.map(|v| v.map({rt}::Domain));"
+                    );
+                } else {
+                    let _ = writeln!(prelude, "    let __{f} = params.{f}.map({rt}::Domain);");
+                }
             }
             value.insert(p.name.clone(), (expr, cond, dom, f));
         }
@@ -733,6 +751,24 @@ impl Generator<'_> {
         Ok(o)
     }
 
+    /// Rust type of a parameter: an array whose elements may be NULL takes
+    /// `&[Option<T>]`.
+    fn param_type(&mut self, p: &pgzest_query::descriptor::ParamDesc) -> Result<RustTy, String> {
+        if p.elements == Some(NullabilityDesc::Nullable)
+            && !self.opts.overrides.contains_key(&p.ty.pg)
+            && let Some(TypeKind::Array { element }) =
+                self.ts.def(&qname(&p.ty.pg)).map(|d| d.kind.clone())
+        {
+            let e = self.rust_type(&element.to_string())?;
+            return Ok(RustTy {
+                owned: format!("Vec<Option<{}>>", e.owned),
+                borrowed: format!("&'a [Option<{}>]", e.owned),
+                lifetime: true,
+            });
+        }
+        self.rust_type(&p.ty.pg)
+    }
+
     /// The type (or array element) is a domain.
     fn is_domain(&self, qualified: &str) -> bool {
         matches!(
@@ -882,7 +918,7 @@ pub fn inline_query(
             (Some(oid), Some(v)) => v.push(oid),
             _ => oids = None,
         }
-        let t = g.rust_type(&p.ty.pg)?;
+        let t = g.param_type(p)?;
         let ty = t.borrowed.replace("&'a ", "&");
         let ty = match p.nullable {
             NullabilityDesc::Nullable => format!("Option<{ty}>"),
