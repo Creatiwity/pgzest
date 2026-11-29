@@ -6,11 +6,25 @@ from the commit messages ([Conventional Commits](https://www.conventionalcommits
 versions follow [Semantic Versioning](https://semver.org) — before 1.0, a
 minor version may break.
 
-## [0.2.3] - 2026-11-13
+## [0.3.0] - 2026-11-29
+
+### Features
+
+- **catalog**: ALTER INDEX/SEQUENCE … RENAME TO and REFRESH MATERIALIZED VIEW (5e9ef1b)
+- **query**: `:script` and utility statements as named queries (62229a9)
+- **codegen**: [**breaking**] nullable array elements and partial updates (a60ca5f)
+- **runtime**: `tracing` feature, one client span per generated call (85ae49a)
+- **runtime**: `postgis` feature, geometry and geography as geo-types (72e5237)
+- **query**: WHERE blocks sent as guards, not variants (decision 0004) (ef029f0)
 
 ### Fixes
 
 - **macros**: hovering a query string shows the query, not the generated code (db08a64)
+- **query**: render variants statement by statement before analysis (5c10376)
+
+### Documentation
+
+- **decisions**: 0004, WHERE blocks as guards rather than variants (16b9c90)
 
 ## [0.2.2] - 2026-11-13
 
