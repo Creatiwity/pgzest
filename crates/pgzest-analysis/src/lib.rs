@@ -499,6 +499,26 @@ mod tolerance_tests {
     const BAD: &str = "CREATE TABLE t (a INT);\nSELCT oops;";
 
     #[test]
+    fn refresh_and_truncate_are_checked() {
+        let sql = "CREATE TABLE t (a INT);\n\
+                   CREATE MATERIALIZED VIEW mv AS SELECT a FROM t;\n\
+                   REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA;\n\
+                   REFRESH MATERIALIZED VIEW t;\n\
+                   REFRESH MATERIALIZED VIEW missing;\n\
+                   TRUNCATE t, missing;";
+        let r = analyze_source_self_contained(sql, &AnalysisOptions::default());
+        let messages: Vec<&str> = r.diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "\"t\" is not a materialized view",
+                "relation \"missing\" does not exist",
+                "relation \"missing\" does not exist",
+            ]
+        );
+    }
+
+    #[test]
     fn default_warn_makes_invalid_sql_visible() {
         let r = analyze_source_self_contained(BAD, &AnalysisOptions::default());
         let d = r

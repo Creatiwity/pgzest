@@ -218,6 +218,20 @@ pub fn emit_utility(u: &UtilityKind) -> String {
             out.push(';');
             out
         }
+        UtilityKind::Refresh {
+            name,
+            concurrently,
+            with_data,
+        } => format!(
+            "REFRESH MATERIALIZED VIEW {}{}{};",
+            if *concurrently { "CONCURRENTLY " } else { "" },
+            emit_object_name(name),
+            match with_data {
+                None => "",
+                Some(true) => " WITH DATA",
+                Some(false) => " WITH NO DATA",
+            }
+        ),
     }
 }
 
@@ -875,6 +889,16 @@ pub fn emit_ddl(ddl: &DdlStatement) -> String {
         ),
         DdlStatement::CreateView(cv) => emit_create_view(cv),
         DdlStatement::CreateSequence(cs) => emit_create_sequence(cs),
+        DdlStatement::Rename(r) => format!(
+            "ALTER {} {}{} RENAME TO {};",
+            match r.kind {
+                crate::ddl::RenamedKind::Index => "INDEX",
+                crate::ddl::RenamedKind::Sequence => "SEQUENCE",
+            },
+            if r.if_exists { "IF EXISTS " } else { "" },
+            emit_object_name(&r.name),
+            emit_ident(&r.to)
+        ),
         DdlStatement::Drop(d) => emit_drop(d),
     }
 }

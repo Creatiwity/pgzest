@@ -235,6 +235,12 @@ pub fn check_applied(
                     sink.push(a.table_columns(&t.table, &t.columns), span);
                 }
             }
+            UtilityKind::Truncate { tables, .. } => {
+                for t in tables {
+                    sink.push(a.table_columns(t, &[]), span);
+                }
+            }
+            UtilityKind::Refresh { name, .. } => sink.push(a.materialized_view(name), span),
             UtilityKind::Do { body, .. } => {
                 empty_body(body, "DO", span, sink.out);
                 if let FunctionBody::Parsed(b) = body {
@@ -499,6 +505,26 @@ fn empty_body(body: &FunctionBody, name: &str, span: Span, out: &mut Vec<Diagnos
 impl Analyzer<'_> {
     /// `COPY table (columns)`, `ANALYZE table (columns)`: the table and its
     /// columns exist.
+    /// `REFRESH MATERIALIZED VIEW name`: a materialized view, nothing else.
+    fn materialized_view(&mut self, name: &ObjectName) -> Result<(), SemaError> {
+        let (schema, n) = split_name(name);
+        let rel = self.ts.relation(schema, n, &self.path).ok_or_else(|| {
+            SemaError::new(
+                codes::TABLE_NOT_FOUND,
+                format!("relation \"{n}\" does not exist"),
+                Span::DUMMY,
+            )
+        })?;
+        if rel.kind != pgzest_catalog::model::RelationKind::MaterializedView {
+            return Err(SemaError::new(
+                codes::OBJECT_NOT_FOUND,
+                format!("\"{n}\" is not a materialized view"),
+                Span::DUMMY,
+            ));
+        }
+        Ok(())
+    }
+
     fn table_columns(&mut self, name: &ObjectName, columns: &[Ident]) -> Result<(), SemaError> {
         let (schema, n) = split_name(name);
         let rel = self.ts.relation(schema, n, &self.path).ok_or_else(|| {

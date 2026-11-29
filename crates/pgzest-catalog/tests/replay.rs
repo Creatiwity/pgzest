@@ -257,3 +257,59 @@ fn non_evaluable_condition_is_reported() {
     assert!(d.iter().all(|x| x.code == "ddl-not-replayed"));
     assert!(!r.catalog.relations.contains_key(&q("t")));
 }
+
+#[test]
+fn renaming_indexes_and_sequences() {
+    let (r, d) = replay(
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, code TEXT);\n\
+         CREATE INDEX t_code_idx ON t (code);\n\
+         ALTER TABLE t RENAME TO t_old;\n\
+         ALTER INDEX t_pkey RENAME TO t_old_pkey;\n\
+         ALTER INDEX t_code_idx RENAME TO t_old_code_idx;\n\
+         ALTER SEQUENCE t_id_seq RENAME TO t_old_id_seq;\n\
+         ALTER INDEX IF EXISTS missing RENAME TO other;\n\
+         ALTER SEQUENCE IF EXISTS missing RENAME TO other;",
+    );
+    assert!(d.is_empty(), "{d:?}");
+    // The index backing the primary key renames the constraint.
+    assert_eq!(constraint_names(&r, "t_old"), ["t_old_pkey"]);
+    let index = &r.catalog.indexes[&q("t_old_code_idx")];
+    assert_eq!(index.table, q("t_old"));
+    assert_eq!(
+        index.definition,
+        "CREATE INDEX t_old_code_idx ON t_old (code);"
+    );
+    assert!(!r.catalog.sequences.contains_key(&q("t_id_seq")));
+    assert_eq!(
+        r.catalog.sequences[&q("t_old_id_seq")].owned_by,
+        Some((q("t_old"), "id".to_string()))
+    );
+    assert_eq!(
+        r.catalog.relations[&q("t_old")].columns[0]
+            .default
+            .as_deref(),
+        Some("nextval('t_old_id_seq'::regclass)")
+    );
+}
+
+#[test]
+fn renaming_errors_like_postgres() {
+    let (_, d) = replay(
+        "CREATE TABLE t (id INT PRIMARY KEY, code TEXT);\n\
+         CREATE INDEX t_code_idx ON t (code);\n\
+         ALTER INDEX missing RENAME TO other;\n\
+         ALTER SEQUENCE t_code_idx RENAME TO other;\n\
+         ALTER INDEX t_code_idx RENAME TO t;\n\
+         ALTER INDEX t_code_idx RENAME TO t_pkey;",
+    );
+    let messages: Vec<&str> = d.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "index \"missing\" does not exist",
+            "sequence \"t_code_idx\" does not exist",
+            "relation \"public.t\" already exists",
+            "relation \"public.t_pkey\" already exists",
+        ]
+    );
+}

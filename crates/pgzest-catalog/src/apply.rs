@@ -476,6 +476,7 @@ impl Applier<'_> {
                 }
             }
             DdlStatement::CreateIndex(ci) => self.create_index(ci),
+            DdlStatement::Rename(r) => self.rename_object(r),
             DdlStatement::CreateType(ct) => self.create_type(ct),
             DdlStatement::AlterType(at) => self.alter_type(at),
             DdlStatement::CreateDomain(cd) => {
@@ -1565,6 +1566,9 @@ impl Applier<'_> {
         for i in self.cat.indexes.values_mut() {
             if i.table == *from {
                 i.table = to.clone();
+                // The emitted definition names its table.
+                i.definition =
+                    redefine_index(&i.definition, |ci| ci.table = renamed(&ci.table, from, &to));
             }
         }
         for s in self.cat.sequences.values_mut() {
@@ -1621,6 +1625,130 @@ impl Applier<'_> {
     }
 
     // ── Indexes ──────────────────────────────────────────────────────────────
+
+    /// `ALTER INDEX | SEQUENCE … RENAME TO`. An index backing a primary key,
+    /// unique or exclusion constraint renames the constraint too, as in
+    /// PostgreSQL. Indexes, sequences and relations share a namespace.
+    fn rename_object(&mut self, r: &pgzest_ast::ddl::RenameObject) {
+        use pgzest_ast::ddl::RenamedKind;
+        let (schema, name) = split_name(&r.name);
+        let candidates: Vec<String> = match schema {
+            Some(s) => vec![s.to_string()],
+            None => self
+                .path
+                .lookup_order()
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        };
+        let is_constraint_index = |rel: &Relation, n: &str| {
+            rel.constraints.iter().any(|c| {
+                c.name == n
+                    && matches!(
+                        c.kind,
+                        ConstraintKind::PrimaryKey { .. }
+                            | ConstraintKind::Unique { .. }
+                            | ConstraintKind::Exclude { .. }
+                    )
+            })
+        };
+        let found = candidates.iter().find_map(|s| {
+            let q = QName::new(s.clone(), name);
+            let exists = match r.kind {
+                RenamedKind::Sequence => self.cat.sequences.contains_key(&q),
+                RenamedKind::Index => {
+                    self.cat.indexes.contains_key(&q)
+                        || self
+                            .cat
+                            .relations
+                            .values()
+                            .any(|rel| rel.name.schema == *s && is_constraint_index(rel, name))
+                }
+            };
+            exists.then_some(q)
+        });
+        let what = match r.kind {
+            RenamedKind::Index => "index",
+            RenamedKind::Sequence => "sequence",
+        };
+        let Some(from) = found else {
+            if !r.if_exists {
+                self.error(
+                    codes::OBJECT_NOT_FOUND,
+                    format!("{what} \"{}\" does not exist", written(&r.name)),
+                );
+            }
+            return;
+        };
+        let to = QName::new(from.schema.clone(), r.to.value.clone());
+        let taken = self.cat.relations.contains_key(&to)
+            || self.cat.indexes.contains_key(&to)
+            || self.cat.sequences.contains_key(&to)
+            || self
+                .cat
+                .relations
+                .values()
+                .any(|rel| rel.name.schema == to.schema && is_constraint_index(rel, &to.name));
+        if taken {
+            self.error(
+                codes::OBJECT_ALREADY_EXISTS,
+                format!("relation \"{to}\" already exists"),
+            );
+            return;
+        }
+        match r.kind {
+            RenamedKind::Sequence => {
+                if let Some(mut s) = self.cat.sequences.remove(&from) {
+                    s.name = to.clone();
+                    s.definition = s.definition.map(|d| redefine_sequence(&d, &from, &to));
+                    self.cat.sequences.insert(to.clone(), s);
+                }
+                // A default designates its sequence by OID: PostgreSQL shows
+                // it under its new name.
+                let olds = [
+                    format!("'{}'::regclass", from.name),
+                    format!("'{}.{}'::regclass", from.schema, from.name),
+                ];
+                let new = format!("'{}'::regclass", to.name);
+                for rel in self.cat.relations.values_mut() {
+                    for c in &mut rel.columns {
+                        if let Some(d) = &mut c.default
+                            && d.starts_with("nextval(")
+                        {
+                            for old in &olds {
+                                if d.contains(old.as_str()) {
+                                    *d = d.replace(old.as_str(), &new);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RenamedKind::Index => {
+                if let Some(mut i) = self.cat.indexes.remove(&from) {
+                    i.name = to.clone();
+                    i.definition = redefine_index(&i.definition, |ci| {
+                        ci.name = Some(Ident {
+                            value: to.name.clone(),
+                            quoted: false,
+                        })
+                    });
+                    self.cat.indexes.insert(to, i);
+                    return;
+                }
+                for rel in self.cat.relations.values_mut() {
+                    if rel.name.schema != from.schema {
+                        continue;
+                    }
+                    for c in &mut rel.constraints {
+                        if c.name == from.name {
+                            c.name = to.name.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn create_index(&mut self, ci: &pgzest_ast::ddl::CreateIndex) {
         let Some(table) = self.relation_name(&ci.table) else {
@@ -2586,6 +2714,45 @@ fn strip_modifiers(ty: &TypeRef) -> TypeRef {
 
 /// Name of an index column carrying an expression (`FigureIndexColname`):
 /// name of the function or column, otherwise `expr`.
+/// `written` (a name designating `from`) made to designate `to`: qualified
+/// if it was, or if the schema changes.
+fn renamed(written: &ObjectName, from: &QName, to: &QName) -> ObjectName {
+    let ident = |v: &str| Ident {
+        value: v.to_string(),
+        quoted: false,
+    };
+    if written.0.len() >= 2 || from.schema != to.schema {
+        ObjectName(vec![ident(&to.schema), ident(&to.name)])
+    } else {
+        ObjectName(vec![ident(&to.name)])
+    }
+}
+
+/// An emitted `CREATE INDEX`, re-read, changed by `f`, emitted again.
+/// Unchanged if it does not read back (it always does: pgzest emitted it).
+fn redefine_index(definition: &str, f: impl FnOnce(&mut pgzest_ast::ddl::CreateIndex)) -> String {
+    match pgzest_parser::parse(definition).as_deref() {
+        Ok([Statement::Ddl(DdlStatement::CreateIndex(ci))]) => {
+            let mut ci = ci.clone();
+            f(&mut ci);
+            emit_statement(&Statement::Ddl(DdlStatement::CreateIndex(ci)))
+        }
+        _ => definition.to_string(),
+    }
+}
+
+/// An emitted `CREATE SEQUENCE`, under the name `to`.
+fn redefine_sequence(definition: &str, from: &QName, to: &QName) -> String {
+    match pgzest_parser::parse(definition).as_deref() {
+        Ok([Statement::Ddl(DdlStatement::CreateSequence(cs))]) => {
+            let mut cs = cs.clone();
+            cs.name = renamed(&cs.name, from, to);
+            emit_statement(&Statement::Ddl(DdlStatement::CreateSequence(cs)))
+        }
+        _ => definition.to_string(),
+    }
+}
+
 fn index_column_name(e: &pgzest_ast::Expr) -> String {
     match output_name(e).as_str() {
         "?column?" => "expr".to_string(),

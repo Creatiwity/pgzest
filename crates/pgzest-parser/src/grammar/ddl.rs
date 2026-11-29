@@ -27,6 +27,56 @@ use crate::error::ParseError;
 
 type Result<T> = std::result::Result<T, ParseError>;
 
+// ── ALTER INDEX | SEQUENCE … RENAME TO ────────────────────────────────────────
+
+/// `ALTER {INDEX | SEQUENCE} [IF EXISTS] name RENAME TO`: the other forms
+/// stay with sqlparser (and are reported as not modeled).
+pub(crate) fn is_alter_rename(p: &Parser) -> bool {
+    if keyword_at(p, 0) != Some(Keyword::ALTER)
+        || !matches!(keyword_at(p, 1), Some(Keyword::INDEX | Keyword::SEQUENCE))
+    {
+        return false;
+    }
+    let mut n = 2;
+    if keyword_at(p, n) == Some(Keyword::IF) && keyword_at(p, n + 1) == Some(Keyword::EXISTS) {
+        n += 2;
+    }
+    n += 1;
+    while p.peek_nth_token_ref(n).token == Token::Period {
+        n += 2;
+    }
+    keyword_at(p, n) == Some(Keyword::RENAME) && keyword_at(p, n + 1) == Some(Keyword::TO)
+}
+
+pub(crate) fn parse_alter_rename(p: &mut Parser) -> Result<Statement> {
+    use pgzest_ast::ddl::{RenameObject, RenamedKind};
+    p.expect_keyword_is(Keyword::ALTER).map_err(pe)?;
+    let kind = match p
+        .expect_one_of_keywords(&[Keyword::INDEX, Keyword::SEQUENCE])
+        .map_err(pe)?
+    {
+        Keyword::INDEX => RenamedKind::Index,
+        _ => RenamedKind::Sequence,
+    };
+    let if_exists = p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let name = convert_object_name(p.parse_object_name(false).map_err(pe)?);
+    p.expect_keywords(&[Keyword::RENAME, Keyword::TO])
+        .map_err(pe)?;
+    let to = convert_ident(p.parse_identifier().map_err(pe)?);
+    if p.peek_token_ref().token != Token::EOF {
+        let found = p.peek_token_ref().clone();
+        return Err(pe(p
+            .expected_ref::<()>("end of statement", &found)
+            .unwrap_err()));
+    }
+    Ok(Statement::Ddl(DdlStatement::Rename(RenameObject {
+        kind,
+        name,
+        if_exists,
+        to,
+    })))
+}
+
 // ── CREATE TABLE ──────────────────────────────────────────────────────────────
 
 /// `CREATE [GLOBAL|LOCAL] [TEMP|TEMPORARY|UNLOGGED] TABLE [IF NOT EXISTS] name (`

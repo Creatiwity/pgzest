@@ -110,6 +110,41 @@ pub(crate) fn parse_maintenance(p: &mut Parser) -> Result<Statement> {
     }))
 }
 
+pub(crate) fn is_refresh(p: &Parser) -> bool {
+    matches!(&p.peek_token_ref().token, Token::Word(w) if w.value.eq_ignore_ascii_case("refresh"))
+        && keyword_at(p, 1) == Some(Keyword::MATERIALIZED)
+}
+
+/// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`
+pub(crate) fn parse_refresh(p: &mut Parser) -> Result<Statement> {
+    p.next_token();
+    p.expect_keywords(&[Keyword::MATERIALIZED, Keyword::VIEW])
+        .map_err(pe)?;
+    let concurrently = p.parse_keyword(Keyword::CONCURRENTLY);
+    let name = convert_object_name(p.parse_object_name(false).map_err(pe)?);
+    let with_data = if p.parse_keyword(Keyword::WITH) {
+        let no = p.parse_keyword(Keyword::NO);
+        p.expect_keyword_is(Keyword::DATA).map_err(pe)?;
+        Some(!no)
+    } else {
+        None
+    };
+    if p.peek_token_ref().token != Token::EOF {
+        let found = p.peek_token_ref().clone();
+        return Err(pe(p
+            .expected_ref::<()>("end of statement", &found)
+            .unwrap_err()));
+    }
+    Ok(Statement::Utility(Utility {
+        span: Span::DUMMY,
+        kind: UtilityKind::Refresh {
+            name,
+            concurrently,
+            with_data,
+        },
+    }))
+}
+
 /// Word (keyword or identifier), uppercase.
 fn word(p: &mut Parser) -> Result<String> {
     match &p.next_token().token {

@@ -67,6 +67,15 @@ pub enum UtilityKind {
         /// Empty: all tables of the database.
         tables: Vec<MaintenanceTarget>,
     },
+    /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
+    Refresh {
+        name: ObjectName,
+        concurrently: bool,
+        /// `WITH DATA` (`Some(true)`, the default) or `WITH NO DATA`
+        /// (`Some(false)`: the view is emptied and left unscannable), as
+        /// written.
+        with_data: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

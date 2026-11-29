@@ -25,7 +25,27 @@ pub enum DdlStatement {
     CreateSchema(CreateSchema),
     CreateView(CreateView),
     CreateSequence(CreateSequence),
+    /// `ALTER INDEX | SEQUENCE [IF EXISTS] name RENAME TO new`.
+    Rename(RenameObject),
     Drop(DropObject),
+}
+
+/// `ALTER INDEX [IF EXISTS] name RENAME TO new`,
+/// `ALTER SEQUENCE [IF EXISTS] name RENAME TO new`. A table is renamed by
+/// `ALTER TABLE … RENAME TO` ([`AlterTableOp::RenameTo`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenameObject {
+    pub kind: RenamedKind,
+    pub name: ObjectName,
+    pub if_exists: bool,
+    /// New name, in the same schema.
+    pub to: Ident,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenamedKind {
+    Index,
+    Sequence,
 }
 
 // ── CREATE TABLE ─────────────────────────────────────────────────────────────

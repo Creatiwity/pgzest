@@ -50,8 +50,14 @@ pub(crate) fn parse(
     if ddl::is_alter_type_set_schema(p) {
         return plain(ddl::parse_alter_type_set_schema(p));
     }
+    if ddl::is_alter_rename(p) {
+        return plain(ddl::parse_alter_rename(p));
+    }
     if utility::is_maintenance(p) {
         return plain(utility::parse_maintenance(p));
+    }
+    if utility::is_refresh(p) {
+        return plain(utility::parse_refresh(p));
     }
     None
 }

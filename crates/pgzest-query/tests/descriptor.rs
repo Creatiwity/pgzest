@@ -465,7 +465,10 @@ fn variants_are_rendered_statement_by_statement() {
     assert!(out.contains("SELECT 1 FROM pages p;"), "{out}");
     // An invalid structure stays as written: the file parser reports it.
     assert!(out.contains("SELECT 1 [[ AND [[ x ]] ]];"), "{out}");
-    assert!(out.ends_with("SELECT 1 FROM pages WHERE true AND id = $id"), "{out}");
+    assert!(
+        out.ends_with("SELECT 1 FROM pages WHERE true AND id = $id"),
+        "{out}"
+    );
 }
 
 #[test]
