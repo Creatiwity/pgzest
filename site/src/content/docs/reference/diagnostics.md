@@ -57,7 +57,9 @@ Every diagnostic carries a code: the one to name in `[rules]` of `pgzest.toml` t
 | `query-parameter-gap` | Positional parameters with a gap (`$1`, `$3` without `$2`). |
 | `query-file-extension` | File in `[queries] directory` that is not a `.sql`. |
 | `query-parameter-invalid` | Malformed parameter (`$0`, `$pageId`). |
-| `query-not-describable` | Query the describer does not cover (other than SELECT, INSERT, UPDATE, DELETE, CALL). |
+| `query-not-describable` | Query the describer does not cover: a statement other than SELECT, INSERT, UPDATE, DELETE, CALL, COPY … FROM STDIN, ANALYZE, VACUUM, TRUNCATE, REFRESH MATERIALIZED VIEW (DDL goes in a `:script`). |
+| `script-changes-schema` | `:script` that leaves the schema changed, or whose effect on it cannot be followed. |
+| `script-statement-invalid` | Statement that cannot run in a `:script` (one transaction, no data stream): `VACUUM`, `CREATE INDEX CONCURRENTLY`, `COPY`, `BEGIN`… |
 | `query-parameter-untyped` | Parameter whose type no usage determines. |
 | `query-cardinality-mismatch` | Declared cardinality incompatible with the query's. |
 

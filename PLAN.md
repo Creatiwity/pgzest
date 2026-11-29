@@ -847,6 +847,22 @@ Additions (2026-11-03, after exit):
   Variants obtained by equal-length erasure: file positions
   preserved.
 
+Additions (2026-11-29, siren adoption — `docs/adoption/siren.md`):
+- `:script`: several statements in one transaction (one simple-query
+  message), each checked against the schema of its moment, the schema
+  reached compared to the starting one by the migration diff (temporary
+  objects aside): table swaps and staging without leaving the checked
+  world. No parameters; a choice may be repeated (same options, its own
+  text per occurrence). Oracle `tests/scripts.rs`: pgzest's verdict
+  (kept, changed, rejected) is PostgreSQL's.
+- `ANALYZE`, `VACUUM`, `TRUNCATE`, `REFRESH MATERIALIZED VIEW` described
+  as `:none` queries; `ALTER INDEX | SEQUENCE … RENAME TO` replayed (an
+  index backing a constraint renames it); views bound to the relations
+  they read (they follow a rename, block a `DROP` without `CASCADE`), as
+  are defaults to the sequence they draw from.
+- Variants: the structure is read statement by statement (two queries of
+  a file may name a choice alike).
+
 Remaining:
 - Fragments in a hand-written `CREATE FUNCTION … AS $$…$$`: not
   inserted (a dollar string is not interpreted); use `@function`.

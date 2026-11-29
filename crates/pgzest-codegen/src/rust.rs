@@ -510,6 +510,10 @@ impl Generator<'_> {
         };
         use pgzest_query::Cardinality;
         let (ret, call) = match (d.cardinality, &row_ty) {
+            (Cardinality::Script, _) => (
+                "()".to_string(),
+                format!("{rt}::execute_script(client, {qref}, {bound})"),
+            ),
             (Cardinality::None, _) | (_, None) => (
                 "u64".to_string(),
                 format!("{rt}::execute(client, {qref}, {bound})"),
@@ -945,6 +949,11 @@ pub fn inline_query(
     }
     use pgzest_query::Cardinality;
     let cardinality = match (d.cardinality, &row) {
+        (Cardinality::Script, _) => {
+            return Err(
+                "a `:script` is a named query (a `.sql` file of the queries directory)".into(),
+            );
+        }
         (Cardinality::None, _) | (_, None) => "NoRows",
         (Cardinality::One, _) => "One",
         (Cardinality::Optional, _) => "Optional",

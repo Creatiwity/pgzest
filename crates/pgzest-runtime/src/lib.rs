@@ -200,6 +200,26 @@ pub async fn execute<C: GenericClient + ?Sized>(
     }
 }
 
+/// Script (`:script`): its statements sent in a single simple-query
+/// message, which PostgreSQL runs as one implicit transaction — all or
+/// nothing — unless the caller already opened one (they then run in it).
+/// A script takes no parameters (checked at compile time): `params` is
+/// always empty.
+pub async fn execute_script<C: GenericClient + ?Sized>(
+    client: &C,
+    q: &Query,
+    params: &[Param<'_>],
+) -> Result<(), Error> {
+    debug_assert!(params.is_empty(), "a script takes no parameters");
+    client
+        .batch_execute(q.sql)
+        .await
+        .map_err(|source| Error::Db {
+            query: q.name,
+            source,
+        })
+}
+
 /// PostgreSQL enum seen as its labels: text encoding and decoding
 /// (the binary form of an enum is its label). Implemented by generated code.
 pub trait PgEnum: Sized {

@@ -619,6 +619,7 @@ impl Snapshot {
                 opaque: false,
                 definition: None,
                 order: 0,
+                uses: Vec::new(),
             });
         }
         pack

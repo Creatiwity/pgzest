@@ -51,10 +51,11 @@ preamble     := (comment | blank line)*
 query        := header doc* statement
 header       := "-- name:" name cardinality? reference? END_OF_LINE  (at start of line)
 name         := [a-z_][a-z0-9_]*
-cardinality  := ":one" | ":optional" | ":many" | ":none"
+cardinality  := ":one" | ":optional" | ":many" | ":none" | ":script"
 reference    := "->" (module "::")* name
 doc          := "--" text END_OF_LINE                         (before the statement)
 statement    := a single SQL statement, optional trailing ";"
+                (several, separated by ";", for ":script")
 ```
 
 ### Header
@@ -85,6 +86,7 @@ Number of rows returned:
 | `:optional` | zero or one row | `fetch_optional` → `Option<Row>` |
 | `:many` | zero, one or more | `fetch_all` / stream → `Vec<Row>` |
 | `:none` | no row (no `RETURNING`) | `execute` → number of affected rows |
+| `:script` | several statements, no row ([scripts](#scripts)) | `execute_script` → `()` |
 
 The marker is **optional**: cardinality is inferred (equality on a unique
 key → `:optional`, etc.):
@@ -102,9 +104,18 @@ documentation, carried over into the generated code.
 
 ### Statement
 
-- **A single** statement per query; the trailing `;` is optional.
+- **A single** statement per query (a [`:script`](#scripts) aside); the
+  trailing `;` is optional.
 - Any SQL outside a query (before the first header, or a second statement
   under the same header) is an error.
+- Besides `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CALL` and
+  `COPY … FROM STDIN`, a query can be `ANALYZE`, `VACUUM`, `TRUNCATE` or
+  `REFRESH MATERIALIZED VIEW`: checked against the schema, without
+  parameters (PostgreSQL binds none there), `:none`.
+- A statement changing the schema (`CREATE`, `ALTER`, `DROP`) is not a
+  query: the schema lives in the schema files and migrations. To change it
+  for a while and put it back (a table swap, a staging table), write a
+  [`:script`](#scripts).
 - A query file is a `.sql`. It can insert the project's **fragments**
   (`@name`, see below); statement macros (`@function`…) have no place
   there.
@@ -134,6 +145,10 @@ LIMIT $limit;
   is written for several tables
   (`FROM {{ t: current = stock | next = stock_next }}`); a fragment only
   substitutes qualifiers, never a table name.
+- A choice may be repeated under the same name, with the same option
+  names in the same order: every occurrence takes the option chosen, each
+  with its own text (`{{ t: a = stock | b = sales }}` then
+  `{{ t: a = stock_next | b = sales_next }}`).
 - Each combination is a **variant**, described at compile time (at most
   256); all must return the same columns. An error in a variant is
   reported at its position, with the variant as a note.
@@ -142,6 +157,45 @@ LIMIT $limit;
 - `[[` after an expression (subscript or array constructor, `ARRAY[[`)
   does not open a block; nothing is recognized inside a string or a
   comment. No block inside a block, nor a choice inside a block.
+
+## Scripts
+
+A `:script` runs several statements as **one transaction** and returns
+nothing. It is for what changes the schema for a while and puts it back:
+swapping a table rebuilt aside, a staging table, indexes dropped then
+rebuilt around a load.
+
+```sql
+-- name: replace_stock :script
+CREATE TABLE stock_next (LIKE stock INCLUDING ALL);
+INSERT INTO stock_next SELECT * FROM stock_staging;
+ALTER TABLE stock RENAME TO stock_old;
+ALTER INDEX stock_pkey RENAME TO stock_old_pkey;
+ALTER TABLE stock_next RENAME TO stock;
+ALTER INDEX stock_next_pkey RENAME TO stock_pkey;
+DROP TABLE stock_old;
+ANALYZE stock;
+```
+
+- Each statement is checked against the schema **of its moment**, as in a
+  migration: `stock_next` exists from the first line on, `stock_old` after
+  the rename.
+- What PostgreSQL would refuse is reported: a table dropped while a view
+  still reads it (a view follows a renamed table), a sequence still used by
+  another table's default (`LIKE … INCLUDING ALL` copies `nextval` of the
+  old table's sequence).
+- At the end, the schema must be **the one it started from**, temporary
+  objects aside: a forgotten index rename is an error
+  (`script-changes-schema`), listing what differs. The script never becomes
+  part of the project's schema; a lasting change belongs in a migration.
+- No parameters: PostgreSQL binds none in DDL. A name that varies is a
+  [choice](#variant-queries), repeated in each statement that names it.
+- Not in a script: `VACUUM`, `CREATE INDEX CONCURRENTLY` (they cannot run
+  in a transaction), `COPY` (its data stream), `BEGIN`/`COMMIT`/`SAVEPOINT`
+  (the script is the transaction). Write them as their own queries.
+- At run time, the statements go in a single simple-query message:
+  PostgreSQL applies them all or none. Called on a transaction, they run in
+  it.
 
 ## Fragments
 

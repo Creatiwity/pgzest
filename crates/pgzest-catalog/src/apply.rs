@@ -801,6 +801,7 @@ impl Applier<'_> {
             opaque: false,
             definition: None,
             order: self.next_order(),
+            uses: Vec::new(),
         };
         // Inserted first: automatically named constraints must see the table,
         // and an FK may reference itself.
@@ -843,7 +844,17 @@ impl Applier<'_> {
         for (tc, column) in pending {
             self.add_constraint(&name, &tc, column.as_deref(), false);
         }
-        for ci in std::mem::take(&mut self.pending_indexes) {
+        // The copied indexes name the table as the statement did, when that
+        // designates it: their definition reads like one written by hand.
+        let (written_schema, written_name) = split_name(&ct.name);
+        let as_written = self
+            .cat
+            .resolve_relation(written_schema, written_name, self.path)
+            .is_some_and(|r| r.name == name);
+        for mut ci in std::mem::take(&mut self.pending_indexes) {
+            if as_written {
+                ci.table = ct.name.clone();
+            }
             self.create_index(&ci);
         }
     }
@@ -1555,6 +1566,11 @@ impl Applier<'_> {
         self.cat.relations.insert(to.clone(), rel);
         self.add_rowtype_array(&to);
         for r in self.cat.relations.values_mut() {
+            for u in &mut r.uses {
+                if u == from {
+                    *u = to.clone();
+                }
+            }
             for c in &mut r.constraints {
                 if let ConstraintKind::ForeignKey { references, .. } = &mut c.kind
                     && references == from
@@ -2186,6 +2202,7 @@ impl Applier<'_> {
             self.add_rowtype_array(&name);
         }
         let order = self.next_order();
+        let uses = self.relations_read(&cv.query);
         self.cat.relations.insert(
             name.clone(),
             Relation {
@@ -2209,8 +2226,26 @@ impl Applier<'_> {
                     cv.clone(),
                 )))),
                 order,
+                uses,
             },
         );
+    }
+
+    /// Relations `sel` reads (CTEs aside), resolved now: a view is bound to
+    /// them, whatever their later names.
+    fn relations_read(&self, sel: &SelectStmt) -> Vec<QName> {
+        let mut names = Vec::new();
+        collect_relations(sel, &mut Vec::new(), &mut names);
+        let mut out: Vec<QName> = Vec::new();
+        for n in names {
+            let (schema, name) = split_name(&n);
+            if let Some(r) = self.cat.resolve_relation(schema, name, self.path)
+                && !out.contains(&r.name)
+            {
+                out.push(r.name.clone());
+            }
+        }
+        out
     }
 
     /// Columns produced by the query of a view or of a `CREATE TABLE … AS`
@@ -2334,6 +2369,46 @@ impl Applier<'_> {
                                     ),
                                 );
                             }
+                            // Its sequences go with it: a default of another
+                            // table still using one blocks the drop.
+                            let owned: Vec<QName> = self
+                                .cat
+                                .sequences
+                                .values()
+                                .filter(|s| s.owned_by.as_ref().is_some_and(|(t, _)| *t == q))
+                                .map(|s| s.name.clone())
+                                .collect();
+                            for seq in &owned {
+                                for (table, column) in self.defaults_using(seq) {
+                                    if table == q {
+                                        continue;
+                                    }
+                                    if d.cascade {
+                                        self.drop_default(&table, &column);
+                                    } else {
+                                        self.error(
+                                            codes::DEPENDENT_OBJECTS,
+                                            format!(
+                                                "cannot drop \"{q}\": the default of {table}.{column} uses its sequence \"{seq}\" (CASCADE required)"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            let views = self.views_using(&q);
+                            if !d.cascade && !views.is_empty() {
+                                self.error(
+                                    codes::DEPENDENT_OBJECTS,
+                                    format!(
+                                        "cannot drop \"{q}\": {} depend(s) on it (CASCADE required)",
+                                        views
+                                            .iter()
+                                            .map(|v| format!("view \"{v}\""))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                );
+                            }
                             self.drop_relation(&q);
                             true
                         }
@@ -2434,7 +2509,55 @@ impl Applier<'_> {
         }
     }
 
+    /// Columns whose default draws from sequence `seq` (`nextval`, bound
+    /// by OID in PostgreSQL: the name it is shown under is the current one).
+    fn defaults_using(&self, seq: &QName) -> Vec<(QName, String)> {
+        let literals = [
+            format!("'{}'::regclass", seq.name),
+            format!("'{}.{}'::regclass", seq.schema, seq.name),
+        ];
+        let mut out = Vec::new();
+        for r in self.cat.relations.values() {
+            for c in &r.columns {
+                if c.default.as_deref().is_some_and(|d| {
+                    d.starts_with("nextval(") && literals.iter().any(|l| d.contains(l.as_str()))
+                }) {
+                    out.push((r.name.clone(), c.name.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn drop_default(&mut self, table: &QName, column: &str) {
+        if let Some(c) = self
+            .cat
+            .relations
+            .get_mut(table)
+            .and_then(|r| r.columns.iter_mut().find(|c| c.name == column))
+        {
+            c.default = None;
+        }
+    }
+
+    /// Views reading `q`, directly.
+    fn views_using(&self, q: &QName) -> Vec<QName> {
+        self.cat
+            .relations
+            .values()
+            .filter(|r| r.uses.contains(q))
+            .map(|r| r.name.clone())
+            .collect()
+    }
+
+    /// Drops `q` and the views reading it (`CASCADE`; without it, the
+    /// caller has reported them).
     fn drop_relation(&mut self, q: &QName) {
+        for v in self.views_using(q) {
+            if v != *q {
+                self.drop_relation(&v);
+            }
+        }
         if let Some(arr) = self.rowtype_array(q) {
             self.cat.types.remove(&arr);
         }
@@ -2751,6 +2874,63 @@ fn redefine_sequence(definition: &str, from: &QName, to: &QName) -> String {
         }
         _ => definition.to_string(),
     }
+}
+
+/// Relation names `sel` reads, CTE names aside (`ctes`: those in scope).
+fn collect_relations(sel: &SelectStmt, ctes: &mut Vec<String>, out: &mut Vec<ObjectName>) {
+    let scope = ctes.len();
+    for cte in &sel.with {
+        if sel.with_recursive {
+            ctes.push(cte.name.value.clone());
+        }
+        if let pgzest_ast::stmt::CteQuery::Select(q) = &cte.query {
+            collect_relations(q, ctes, out);
+        }
+        if !sel.with_recursive {
+            ctes.push(cte.name.value.clone());
+        }
+    }
+    let mut exprs: Vec<&pgzest_ast::Expr> = Vec::new();
+    for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
+        match &t.source {
+            TableSource::Table(n) => {
+                let cte = n.0.len() == 1 && ctes.contains(&n.0[0].value);
+                if !cte {
+                    out.push(n.clone());
+                }
+            }
+            TableSource::Subquery { query, .. } => collect_relations(query, ctes, out),
+            TableSource::Function { args, .. } => exprs.extend(args),
+        }
+    }
+    for j in &sel.joins {
+        if let pgzest_ast::stmt::JoinConstraint::On(e) = &j.constraint {
+            exprs.push(e);
+        }
+    }
+    for item in &sel.columns {
+        if let SelectItem::Expr { expr, .. } = item {
+            exprs.push(expr);
+        }
+    }
+    exprs.extend(sel.where_clause.iter());
+    exprs.extend(sel.having.iter());
+    exprs.extend(sel.group_by.iter());
+    exprs.extend(sel.distinct_on.iter());
+    exprs.extend(sel.order_by.iter().map(|o| &o.expr));
+    exprs.extend(sel.values.iter().flatten());
+    exprs.extend(sel.limit.iter());
+    exprs.extend(sel.offset.iter());
+    while let Some(e) = exprs.pop() {
+        for q in e.subqueries() {
+            collect_relations(q, ctes, out);
+        }
+        exprs.extend(e.children());
+    }
+    for op in &sel.set_ops {
+        collect_relations(&op.select, ctes, out);
+    }
+    ctes.truncate(scope);
 }
 
 fn index_column_name(e: &pgzest_ast::Expr) -> String {

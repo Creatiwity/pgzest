@@ -451,6 +451,11 @@ pub struct Relation {
     pub definition: Option<String>,
     #[serde(default, skip_serializing)]
     pub order: u64,
+    /// Relations a view reads, bound when it was created: as in PostgreSQL
+    /// (by OID), they follow a rename, and cannot be dropped without
+    /// `CASCADE` while the view exists.
+    #[serde(default, skip_serializing)]
+    pub uses: Vec<QName>,
 }
 
 impl Relation {

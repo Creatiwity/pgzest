@@ -59,6 +59,33 @@ fn types_nullability_cardinality() {
 }
 
 #[test]
+fn utility_and_script() {
+    // A choice repeated in several statements takes the same option.
+    let code = generate(
+        "-- name: analyze_notes\nANALYZE notes;\n\n\
+         -- name: rebuild :script\n\
+         CREATE TEMP TABLE {{ t: next = notes_next | spare = notes_spare }} (LIKE notes);\n\
+         DROP TABLE {{ t: next = notes_next | spare = notes_spare }};\n",
+        &RustOptions::default(),
+    )
+    .expect("code");
+    for expected in [
+        "pub async fn analyze_notes<C: pgzest_runtime::GenericClient + ?Sized>(client: &C) -> Result<u64, pgzest_runtime::Error> {",
+        "pub struct RebuildParams {\n    pub t: RebuildT,\n}",
+        "pub async fn rebuild<C: pgzest_runtime::GenericClient + ?Sized>(client: &C, params: RebuildParams) -> Result<(), pgzest_runtime::Error> {",
+        "pgzest_runtime::execute_script(client, q, &binds).await",
+    ] {
+        assert!(code.contains(expected), "{expected:?} expected:\n{code}");
+    }
+    let spare = code
+        .lines()
+        .find(|l| l.starts_with("pub const REBUILD_V1"))
+        .expect("variant `spare`");
+    assert_eq!(spare.matches("notes_spare").count(), 2, "{spare}");
+    assert!(!spare.contains("notes_next"), "{spare}");
+}
+
+#[test]
 fn chrono_by_project_choice() {
     let opts = RustOptions {
         temporal: Temporal::Chrono,

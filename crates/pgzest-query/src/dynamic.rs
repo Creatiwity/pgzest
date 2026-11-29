@@ -55,6 +55,10 @@ pub struct Choice {
     pub alternatives: Vec<Alternative>,
     /// `|` separators and the final `}}`, blanked.
     pub marks: Vec<Range<usize>>,
+    /// Later choices of the same name, with the same labels in the same
+    /// order: they take the same option (a script naming a table in several
+    /// statements). Their own `repeats` are empty.
+    pub repeats: Vec<Choice>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -297,16 +301,36 @@ pub fn structure(sql: &str) -> Result<Structure, StructureError> {
                     ));
                 }
             }
-            if out.choices.iter().any(|c| c.name == name) {
-                return Err((at..end, format!("duplicate choice `{name}`")));
-            }
-            out.choices.push(Choice {
+            let choice = Choice {
                 name,
                 range: at..end,
                 head,
                 alternatives,
                 marks,
-            });
+                repeats: Vec::new(),
+            };
+            match out.choices.iter_mut().find(|c| c.name == choice.name) {
+                Some(first) => {
+                    let labels = |c: &Choice| {
+                        c.alternatives
+                            .iter()
+                            .map(|a| a.label.clone())
+                            .collect::<Vec<_>>()
+                    };
+                    if labels(first) != labels(&choice) {
+                        return Err((
+                            at..end,
+                            format!(
+                                "choice `{}` repeated with other options: a repeated choice lists the same names in the same order ({})",
+                                choice.name,
+                                labels(first).join(" | ")
+                            ),
+                        ));
+                    }
+                    first.repeats.push(choice);
+                }
+                None => out.choices.push(choice),
+            }
             i = close + 2;
             continue;
         }
@@ -342,15 +366,17 @@ pub fn render(sql: &str, s: &Structure, sel: &Selection) -> String {
             blank(&block.range);
         }
     }
-    for (choice, picked) in s.choices.iter().zip(&sel.choices) {
-        blank(&choice.head);
-        for m in &choice.marks {
-            blank(m);
-        }
-        for (k, a) in choice.alternatives.iter().enumerate() {
-            blank(&a.head);
-            if k != *picked {
-                blank(&a.body);
+    for (first, picked) in s.choices.iter().zip(&sel.choices) {
+        for choice in std::iter::once(first).chain(&first.repeats) {
+            blank(&choice.head);
+            for m in &choice.marks {
+                blank(m);
+            }
+            for (k, a) in choice.alternatives.iter().enumerate() {
+                blank(&a.head);
+                if k != *picked {
+                    blank(&a.body);
+                }
             }
         }
     }
@@ -425,6 +451,19 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_choice_moves_as_one() {
+        let sql = "SELECT {{ t: a = x | b = y }} FROM {{ t: a = x_next | b = y_next }}";
+        let s = structure(sql).unwrap();
+        assert_eq!(s.choices.len(), 1);
+        assert_eq!(s.choices[0].repeats.len(), 1);
+        assert_eq!(variant_count(&s), 2);
+        let squash = |t: String| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let all = selections(&s);
+        assert_eq!(squash(render(sql, &s, &all[0])), "SELECT x FROM x_next");
+        assert_eq!(squash(render(sql, &s, &all[1])), "SELECT y FROM y_next");
+    }
+
+    #[test]
     fn arrays_and_strings_are_not_blocks() {
         for sql in [
             "SELECT ARRAY[[1,2],[3,4]]",
@@ -446,6 +485,10 @@ mod tests {
                 "no parameter",
             ),
             ("SELECT 1 ORDER BY {{ Sort: a = x | b = y }}", "snake_case"),
+            (
+                "SELECT {{ s: a = x | b = y }} ORDER BY {{ s: b = x | a = y }}",
+                "repeated with other options",
+            ),
             ("SELECT 1 WHERE true [[ AND [[ x ]] ]]", "nested"),
         ] {
             let e = structure(sql).unwrap_err();

@@ -313,3 +313,38 @@ fn renaming_errors_like_postgres() {
         ]
     );
 }
+
+#[test]
+fn views_are_bound_to_the_relations_they_read() {
+    // A view follows a renamed table (PostgreSQL binds it by OID): the
+    // table can no longer be dropped without CASCADE, whatever its name.
+    let (r, d) = replay(
+        "CREATE TABLE t (a INT);\n\
+         CREATE TABLE u (a INT);\n\
+         CREATE VIEW v AS WITH c AS (SELECT a FROM u) SELECT a FROM t WHERE a IN (SELECT a FROM c);\n\
+         CREATE MATERIALIZED VIEW m AS SELECT a FROM v;\n\
+         ALTER TABLE t RENAME TO t_old;\n\
+         CREATE TABLE t (a INT);\n\
+         DROP TABLE t_old;",
+    );
+    let messages: Vec<&str> = d.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["cannot drop \"public.t_old\": view \"public.v\" depend(s) on it (CASCADE required)"]
+    );
+    assert_eq!(
+        r.catalog.relations.get(&q("v")).map(|v| v.uses.clone()),
+        None
+    );
+
+    let (r, d) = replay(
+        "CREATE TABLE t (a INT);\n\
+         CREATE VIEW v AS SELECT a FROM t;\n\
+         CREATE MATERIALIZED VIEW m AS SELECT a FROM v;\n\
+         DROP TABLE t CASCADE;",
+    );
+    assert!(d.is_empty(), "{d:?}");
+    // CASCADE takes the views along, transitively.
+    assert!(!r.catalog.relations.contains_key(&q("v")));
+    assert!(!r.catalog.relations.contains_key(&q("m")));
+}

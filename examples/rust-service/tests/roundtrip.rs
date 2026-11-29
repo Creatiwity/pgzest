@@ -223,6 +223,43 @@ async fn generated_queries_run() {
         plan.join("\n")
     );
 
+    // Whole-table replacement (`:script`): the staging rows become the
+    // table, swapped in under the old names in one transaction.
+    let copied = queries::etablissements::load_staging(
+        &client,
+        [queries::etablissements::LoadStagingRecord {
+            siret: "98765432100015",
+            nom: "Delta",
+            effectif: None,
+            ouvert: None,
+        }],
+    )
+    .await
+    .expect("load_staging");
+    assert_eq!(copied, 1);
+    queries::etablissements::replace_from_staging(&client)
+        .await
+        .expect("replace_from_staging");
+    let n = queries::etablissements::count_etablissements(&client)
+        .await
+        .expect("count");
+    assert_eq!(n.n, 1);
+    let indexes: Vec<String> = client
+        .query(
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'etablissements' ORDER BY 1",
+            &[],
+        )
+        .await
+        .expect("indexes")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(indexes, ["etablissements_pkey", "etablissements_search"]);
+    // Run again: the swap leaves the schema it expects.
+    queries::etablissements::replace_from_staging(&client)
+        .await
+        .expect("replace_from_staging, again");
+
     drop(client);
     admin
         .batch_execute(&format!("DROP DATABASE {db} WITH (FORCE)"))

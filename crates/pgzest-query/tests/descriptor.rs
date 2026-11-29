@@ -472,6 +472,113 @@ fn variants_are_rendered_statement_by_statement() {
 }
 
 #[test]
+fn utility_statements() {
+    let ok = describe(
+        "-- name: a :none\nANALYZE {{ t: p = pages | t = tags }};\n\
+         -- name: b\nTRUNCATE tags;\n\
+         -- name: c\nVACUUM (ANALYZE) pages;\n",
+    );
+    for d in &ok {
+        let d = d.as_ref().expect("described");
+        assert_eq!(d.command, Command::Utility);
+        assert_eq!(d.cardinality, Cardinality::None);
+        assert!(d.params.is_empty() && d.columns.is_empty());
+    }
+    assert_eq!(ok[1].as_ref().unwrap().depends_on, ["public.tags"]);
+    let errors = describe(
+        "-- name: a :one\nANALYZE pages;\n\
+         -- name: b\nTRUNCATE missing;\n\
+         -- name: c\nREFRESH MATERIALIZED VIEW pages;\n\
+         -- name: d\nALTER TABLE pages RENAME TO p;\n",
+    );
+    let first = |i: usize| errors[i].as_ref().unwrap_err()[0].clone();
+    assert!(first(0).contains("declared `one`"), "{}", first(0));
+    assert!(first(1).starts_with("table-not-found"), "{}", first(1));
+    assert!(first(2).contains("not a materialized view"), "{}", first(2));
+    assert_eq!(
+        first(3),
+        "query-not-describable: a statement changing the schema is not a query"
+    );
+}
+
+#[test]
+fn script_leaving_the_schema_as_found() {
+    let src = "-- name: swap :script\n\
+               CREATE TABLE pages_next (LIKE pages INCLUDING ALL);\n\
+               INSERT INTO pages_next (slug, title, site, path) SELECT slug, title, site, path FROM pages;\n\
+               CREATE TEMP TABLE staging (id BIGINT);\n\
+               ALTER TABLE tags DROP CONSTRAINT tags_page_id_fkey;\n\
+               ALTER TABLE pages RENAME TO pages_old;\n\
+               ALTER INDEX pages_pkey RENAME TO pages_old_pkey;\n\
+               ALTER INDEX pages_slug_key RENAME TO pages_old_slug_key;\n\
+               ALTER INDEX pages_site_path_key RENAME TO pages_old_site_path_key;\n\
+               ALTER TABLE pages_next RENAME TO pages;\n\
+               ALTER INDEX pages_next_pkey RENAME TO pages_pkey;\n\
+               ALTER INDEX pages_next_slug_key RENAME TO pages_slug_key;\n\
+               ALTER INDEX pages_next_site_path_key RENAME TO pages_site_path_key;\n\
+               ALTER TABLE tags ADD CONSTRAINT tags_page_id_fkey FOREIGN KEY (page_id) REFERENCES pages;\n\
+               DROP TABLE pages_old;\n\
+               ANALYZE pages;\n";
+    let d = describe(src).remove(0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(d.command, Command::Script);
+    assert_eq!(d.cardinality, Cardinality::Script);
+    assert!(
+        d.sql.contains("DROP TABLE pages_old;\nANALYZE pages"),
+        "{}",
+        d.sql
+    );
+    assert_eq!(d.depends_on, ["public.pages", "public.tags"]);
+}
+
+#[test]
+fn script_errors() {
+    let errors = describe(
+        "-- name: forgotten :script\n\
+         CREATE TABLE pages_next (LIKE pages INCLUDING ALL);\n\
+         ALTER TABLE tags DROP CONSTRAINT tags_page_id_fkey;\n\
+         ALTER TABLE pages RENAME TO pages_old;\n\
+         ALTER TABLE pages_next RENAME TO pages;\n\
+         DROP TABLE pages_old;\n\
+         -- name: lasting :script\n\
+         CREATE INDEX pages_title_idx ON pages (title);\n\
+         -- name: invalid :script\n\
+         BEGIN;\n\
+         SELECT nope FROM pages;\n\
+         VACUUM pages;\n\
+         -- name: parameter :script\n\
+         DELETE FROM tags WHERE page_id = $id;\n",
+    );
+    let messages: Vec<Vec<String>> = errors.into_iter().map(|r| r.unwrap_err()).collect();
+    assert!(
+        messages[0][0].starts_with("script-changes-schema: the script leaves the schema changed"),
+        "{:?}",
+        messages[0]
+    );
+    assert_eq!(
+        messages[1],
+        [
+            "script-changes-schema: the script leaves the schema changed: CREATE INDEX pages_title_idx ON pages (title);"
+        ]
+    );
+    let codes: Vec<&str> = messages[2]
+        .iter()
+        .map(|m| m.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "script-statement-invalid",
+            "column-not-found",
+            "script-statement-invalid"
+        ]
+    );
+    assert_eq!(
+        messages[3],
+        ["query-parameter-invalid: a `:script` takes no parameters"]
+    );
+}
+
+#[test]
 fn query_with_variants() {
     let src = "-- name: page :many\nSELECT id, title FROM pages\nWHERE site = $site\n\
                [[ AND status = $status ]]\n\

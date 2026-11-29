@@ -99,9 +99,16 @@ pub const QUERY_PARAMETER_GAP: &str = "query-parameter-gap";
 pub const QUERY_FILE_EXTENSION: &str = "query-file-extension";
 /// Malformed parameter (`$0`, `$pageId`).
 pub const QUERY_PARAMETER_INVALID: &str = "query-parameter-invalid";
-/// Query the describer does not cover (other than SELECT, INSERT,
-/// UPDATE, DELETE, CALL).
+/// Query the describer does not cover: a statement other than SELECT,
+/// INSERT, UPDATE, DELETE, CALL, COPY … FROM STDIN, ANALYZE, VACUUM,
+/// TRUNCATE, REFRESH MATERIALIZED VIEW (DDL goes in a `:script`).
 pub const QUERY_NOT_DESCRIBABLE: &str = "query-not-describable";
+/// `:script` that leaves the schema changed, or whose effect on it cannot
+/// be followed.
+pub const SCRIPT_CHANGES_SCHEMA: &str = "script-changes-schema";
+/// Statement that cannot run in a `:script` (one transaction, no data
+/// stream): `VACUUM`, `CREATE INDEX CONCURRENTLY`, `COPY`, `BEGIN`…
+pub const SCRIPT_STATEMENT_INVALID: &str = "script-statement-invalid";
 /// Parameter whose type no usage determines.
 pub const QUERY_PARAMETER_UNTYPED: &str = "query-parameter-untyped";
 /// Declared cardinality incompatible with the query's.

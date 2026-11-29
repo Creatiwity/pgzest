@@ -84,6 +84,12 @@ pub enum Command {
     Call,
     /// `COPY table FROM STDIN`: `columns` are the loaded columns.
     CopyIn,
+    /// `ANALYZE`, `VACUUM`, `TRUNCATE`, `REFRESH MATERIALIZED VIEW`: no
+    /// parameters, no rows.
+    Utility,
+    /// `:script`: several statements run as one transaction, leaving the
+    /// schema as they found it.
+    Script,
 }
 
 /// Format of a `COPY … FROM STDIN`.
@@ -260,6 +266,16 @@ fn describe_text(
         start: q.sql_range.start,
         end: q.sql_range.end,
     };
+    if q.cardinality == Some(Cardinality::Script) && !matches!(q.params, Params::None) {
+        return Err(vec![
+            Diagnostic::error(
+                codes::QUERY_PARAMETER_INVALID,
+                "a `:script` takes no parameters",
+            )
+            .with_span(whole)
+            .with_hint("PostgreSQL binds no parameter in DDL; a name that varies is a choice: `{{ t: a = table_a | b = table_b }}`"),
+        ]);
+    }
     // Fragments inserted: the analyzed SQL is not the file text, the source
     // map brings each position back to it. Markers blanked (same length):
     // the parser reads SQL.
@@ -286,6 +302,18 @@ fn describe_text(
                 start: sk.start,
                 end: sk.end,
             }),
+        ]);
+    }
+    if let [Statement::Utility(u)] = outcome.statements.as_slice()
+        && is_plain_utility(&u.kind)
+        && !matches!(q.params, Params::None)
+    {
+        return Err(vec![
+            Diagnostic::error(
+                codes::QUERY_PARAMETER_INVALID,
+                "this statement takes no parameters",
+            )
+            .with_span(whole),
         ]);
     }
     let mut d = describe(
@@ -434,6 +462,9 @@ fn describe(
     whole: Span,
 ) -> Result<Descriptor, Vec<Diagnostic>> {
     let at = |start: usize, end: usize| Span { start, end };
+    if declared == Some(Cardinality::Script) {
+        return describe_script(catalog, name, stmts, positional_sql, whole);
+    }
     let [stmt] = stmts else {
         return Err(vec![
             Diagnostic::error(
@@ -452,11 +483,24 @@ fn describe(
             Command::Call
         }
         Statement::Utility(u) if copy_in(&u.kind).is_some() => Command::CopyIn,
+        Statement::Utility(u) if is_plain_utility(&u.kind) => {
+            return describe_utility(catalog, name, stmt, positional_sql, declared, whole);
+        }
+        Statement::Ddl(_) => {
+            return Err(vec![
+                Diagnostic::error(
+                    codes::QUERY_NOT_DESCRIBABLE,
+                    "a statement changing the schema is not a query",
+                )
+                .with_span(whole)
+                .with_hint("the schema lives in the schema files and migrations; to change it temporarily (a table swap, a staging table), write a `:script` that leaves it as it found it"),
+            ]);
+        }
         _ => {
             return Err(vec![
                 Diagnostic::error(
                     codes::QUERY_NOT_DESCRIBABLE,
-                    "only SELECT, INSERT, UPDATE, DELETE, CALL and COPY … FROM STDIN are described",
+                    "only SELECT, INSERT, UPDATE, DELETE, CALL, COPY … FROM STDIN, ANALYZE, VACUUM, TRUNCATE and REFRESH MATERIALIZED VIEW are described",
                 )
                 .with_span(whole),
             ]);
@@ -599,6 +643,274 @@ fn describe(
         row: None,
         dynamic: None,
     })
+}
+
+/// Utility statement described as a query returning nothing.
+fn is_plain_utility(u: &pgzest_ast::UtilityKind) -> bool {
+    use pgzest_ast::UtilityKind;
+    matches!(
+        u,
+        UtilityKind::Maintenance { .. }
+            | UtilityKind::Truncate { .. }
+            | UtilityKind::Refresh { .. }
+    )
+}
+
+/// `ANALYZE`, `VACUUM`, `TRUNCATE`, `REFRESH MATERIALIZED VIEW`: checked
+/// against the catalog, no parameters, no rows.
+fn describe_utility(
+    catalog: &ProjectCatalog,
+    name: &str,
+    stmt: &Statement,
+    positional_sql: String,
+    declared: Option<Cardinality>,
+    whole: Span,
+) -> Result<Descriptor, Vec<Diagnostic>> {
+    if let Some(d) = declared.filter(|d| *d != Cardinality::None) {
+        return Err(vec![
+            Diagnostic::error(
+                codes::QUERY_CARDINALITY_MISMATCH,
+                format!(
+                    "declared `{}`, but the statement returns no rows",
+                    d.as_str()
+                ),
+            )
+            .with_span(whole),
+        ]);
+    }
+    let mut diags = Vec::new();
+    pgzest_sema::check::check_applied(&catalog.catalog, &catalog.search_path, stmt, &mut diags);
+    let mut errors = Vec::new();
+    keep_errors(diags, stmt, &whole, &mut errors);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(statement_descriptor(
+        catalog,
+        name,
+        std::slice::from_ref(stmt),
+        positional_sql,
+        Command::Utility,
+        Cardinality::None,
+    ))
+}
+
+/// `:script`: the statements replayed in order on a copy of the catalog,
+/// each checked against the state of its moment (as in a migration); the
+/// state reached must be the starting one, temporary objects aside.
+fn describe_script(
+    catalog: &ProjectCatalog,
+    name: &str,
+    stmts: &[Statement],
+    positional_sql: String,
+    whole: Span,
+) -> Result<Descriptor, Vec<Diagnostic>> {
+    use pgzest_catalog::StatementChecker;
+    let checker = pgzest_sema::check::SemaChecker;
+    let mut replay = pgzest_catalog::Replay::new(catalog.catalog.clone());
+    replay.search_path = catalog.search_path.clone();
+    replay.typer = Some(pgzest_sema::ViewTyper::shared());
+    let mut errors = Vec::new();
+    let mut deferred = Vec::new();
+    for s in stmts {
+        if let Some(why) = not_in_script(s) {
+            errors.push(
+                Diagnostic::error(codes::SCRIPT_STATEMENT_INVALID, why)
+                    .with_span(statement_span(s, &whole)),
+            );
+            continue;
+        }
+        let mut diags = Vec::new();
+        replay.apply(s, &mut diags);
+        checker.check_applied(&replay.catalog, &replay.search_path, s, &mut diags);
+        if checker.is_deferred(s) {
+            deferred.push((replay.search_path.clone(), s));
+        }
+        keep_errors(diags, s, &whole, &mut errors);
+    }
+    for (path, s) in deferred {
+        let mut diags = Vec::new();
+        checker.check_deferred(&replay.catalog, &path, s, &mut diags);
+        keep_errors(diags, s, &whole, &mut errors);
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let m = pgzest_catalog::diff::diff(
+        &without_temporary(&catalog.catalog),
+        &without_temporary(&replay.catalog),
+    );
+    if !m.is_empty() {
+        let changes: Vec<String> = m
+            .steps
+            .iter()
+            .map(|s| s.sql.lines().next().unwrap_or_default().to_string())
+            .chain(
+                m.unsupported
+                    .iter()
+                    .map(|u| format!("{}: {}", u.object, u.change)),
+            )
+            .collect();
+        let shown = changes
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let more = changes.len().saturating_sub(3);
+        return Err(vec![
+            Diagnostic::error(
+                codes::SCRIPT_CHANGES_SCHEMA,
+                format!(
+                    "the script leaves the schema changed: {shown}{}",
+                    if more > 0 {
+                        format!(" (and {more} more)")
+                    } else {
+                        String::new()
+                    }
+                ),
+            )
+            .with_span(whole)
+            .with_hint("a `:script` leaves the schema as it found it (temporary objects aside); a lasting change belongs in the schema files or a migration"),
+        ]);
+    }
+    Ok(statement_descriptor(
+        catalog,
+        name,
+        stmts,
+        positional_sql,
+        Command::Script,
+        Cardinality::Script,
+    ))
+}
+
+/// Why `s` cannot run in a script, if it cannot.
+fn not_in_script(s: &Statement) -> Option<&'static str> {
+    use pgzest_ast::utility::{MaintenanceCommand, UtilityKind};
+    match s {
+        Statement::Ddl(pgzest_ast::DdlStatement::CreateIndex(ci)) if ci.concurrently => {
+            Some("CREATE INDEX CONCURRENTLY cannot run inside a transaction: a script is one")
+        }
+        Statement::Utility(u) => match &u.kind {
+            UtilityKind::Maintenance {
+                command: MaintenanceCommand::Vacuum,
+                ..
+            } => Some("VACUUM cannot run inside a transaction: write it as its own `:none` query"),
+            UtilityKind::Transaction(_) => {
+                Some("a script is already one transaction: no BEGIN, COMMIT, ROLLBACK or SAVEPOINT")
+            }
+            UtilityKind::Copy(_) => Some("COPY exchanges a data stream: write it as its own query"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Errors of `diags`, positioned at `s` when they carry no position. A
+/// statement whose effect on the schema cannot be followed is one too: the
+/// script could not be checked.
+fn keep_errors(diags: Vec<Diagnostic>, s: &Statement, whole: &Span, out: &mut Vec<Diagnostic>) {
+    for mut d in diags {
+        let not_followed = d.code == codes::DDL_NOT_REPLAYED;
+        if d.severity != pgzest_diagnostics::Severity::Error && !not_followed {
+            continue;
+        }
+        if not_followed {
+            d.severity = pgzest_diagnostics::Severity::Error;
+        }
+        if d.span.is_none() {
+            d.span = Some(statement_span(s, whole));
+        }
+        out.push(d);
+    }
+}
+
+fn statement_span(s: &Statement, whole: &Span) -> Span {
+    match pgzest_ast::stmt_span(s) {
+        Some(sp) if sp != pgzest_ast::Span::DUMMY => Span {
+            start: sp.start as usize,
+            end: sp.end as usize,
+        },
+        _ => whole.clone(),
+    }
+}
+
+/// The catalog without the session's temporary objects: they are not part
+/// of the schema.
+fn without_temporary(c: &pgzest_catalog::Catalog) -> pgzest_catalog::Catalog {
+    let mut c = c.clone();
+    let temp = |q: &pgzest_catalog::QName| q.schema == "pg_temp";
+    c.relations.retain(|q, _| !temp(q));
+    c.indexes.retain(|q, i| !temp(q) && !temp(&i.table));
+    c.sequences.retain(|q, _| !temp(q));
+    c.types.retain(|q, _| !temp(q));
+    c.triggers.retain(|q, _| !temp(q));
+    c.policies.retain(|q, _| !temp(q));
+    c
+}
+
+/// Descriptor of statements without parameters or rows (utility, script).
+/// Depends on the project relations they name; the fingerprint covers
+/// their definitions.
+fn statement_descriptor(
+    catalog: &ProjectCatalog,
+    name: &str,
+    stmts: &[Statement],
+    sql: String,
+    command: Command,
+    cardinality: Cardinality,
+) -> Descriptor {
+    let emitted: Vec<String> = stmts.iter().map(pgzest_ast::emit::emit_statement).collect();
+    let words: BTreeSet<String> = emitted
+        .iter()
+        .flat_map(|s| {
+            sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, s)
+                .tokenize()
+                .unwrap_or_default()
+        })
+        .filter_map(|t| match t {
+            sqlparser::tokenizer::Token::Word(w) => Some(w.value),
+            _ => None,
+        })
+        .collect();
+    let deps: BTreeSet<Dependency> = catalog
+        .catalog
+        .relations
+        .keys()
+        .filter(|q| !matches!(q.schema.as_str(), "pg_catalog" | "information_schema"))
+        .filter(|q| words.contains(&q.name))
+        .map(|q| Dependency::Relation(q.clone()))
+        .collect();
+    let mut h = Sha256::new();
+    h.update(format!("pgzest-descriptor/{VERSION}\n").as_bytes());
+    h.update(emitted.join("\n").as_bytes());
+    for d in &deps {
+        if let Dependency::Relation(q) = d {
+            h.update(format!("\n{d}=").as_bytes());
+            let rel = catalog.catalog.relations.get(q);
+            h.update(
+                rel.and_then(|r| serde_json::to_string(r).ok())
+                    .unwrap_or_default(),
+            );
+            for i in catalog.catalog.indexes.values().filter(|i| i.table == *q) {
+                h.update(format!("\n{}", i.definition).as_bytes());
+            }
+        }
+    }
+    Descriptor {
+        version: VERSION,
+        name: name.to_string(),
+        sql,
+        command,
+        params: Vec::new(),
+        columns: Vec::new(),
+        cardinality,
+        depends_on: deps.iter().map(ToString::to_string).collect(),
+        fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+        copy: None,
+        row: None,
+        dynamic: None,
+    }
 }
 
 /// `COPY table [(columns)] FROM STDIN [(options)]`: table, columns, format.

@@ -30,14 +30,20 @@ pub enum Cardinality {
     Many,
     /// No row returned (statement without `RETURNING`).
     None,
+    /// Several statements run as one transaction, returning nothing, that
+    /// leave the schema as they found it (table swaps, staging tables):
+    /// each statement is checked against the schema of its moment, as in a
+    /// migration, without becoming part of the project's schema.
+    Script,
 }
 
 impl Cardinality {
-    pub const ALL: [Cardinality; 4] = [
+    pub const ALL: [Cardinality; 5] = [
         Cardinality::One,
         Cardinality::Optional,
         Cardinality::Many,
         Cardinality::None,
+        Cardinality::Script,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -46,6 +52,7 @@ impl Cardinality {
             Cardinality::Optional => "optional",
             Cardinality::Many => "many",
             Cardinality::None => "none",
+            Cardinality::Script => "script",
         }
     }
 
@@ -377,7 +384,10 @@ impl FileParser<'_> {
                     self.outside(range);
                     return;
                 };
-                if b.after_semicolon {
+                if b.after_semicolon && b.cardinality == Some(Cardinality::Script) {
+                    // A script runs several statements.
+                    b.after_semicolon = false;
+                } else if b.after_semicolon {
                     if !b.extra_reported {
                         b.extra_reported = true;
                         self.diagnostics.push(
@@ -463,7 +473,7 @@ impl FileParser<'_> {
                         format!("unknown cardinality: `{m}`"),
                     )
                     .with_span(span(range.clone()))
-                    .with_hint("values: :one, :optional, :many, :none"),
+                    .with_hint("values: :one, :optional, :many, :none, :script"),
                 ),
             }
         }
